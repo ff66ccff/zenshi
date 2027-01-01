@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { getEventListeners } from "node:events";
+import { setImmediate } from "node:timers/promises";
+import { describe, expect, it, vi } from "vitest";
 import { formatSseEvent, parseSseStream, SseDecoder, type SseEvent } from "../src/sse.js";
 
 function streamFromChunks(chunks: readonly (Uint8Array | string)[]): ReadableStream<Uint8Array> {
@@ -133,5 +135,125 @@ describe("SSE parser & encoder", () => {
 
     expect(decoded[0]).toEqual(original[0]);
     expect(decoded[1]?.data).toBe("[DONE]");
+  });
+});
+
+describe("SSE stream cancellation", () => {
+  it("closes an iterator that aborts during acquisition without reading it", async () => {
+    const controller = new AbortController();
+    const reason = new Error("stop opening");
+    const next = vi.fn(async () => ({ done: true as const, value: undefined }));
+    const close = vi.fn(async () => ({ done: true as const, value: undefined }));
+    const source = {
+      [Symbol.asyncIterator]() {
+        controller.abort(reason);
+        return { next, return: close };
+      },
+    };
+    await expect(collectEvents(source, { signal: controller.signal })).rejects.toBe(reason);
+    expect(next).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("stops a pending read without waiting for iterator cleanup queued behind it", async () => {
+    const controller = new AbortController();
+    const reason = new Error("stop reading");
+    let failRead!: (error: Error) => void;
+    const pending = new Promise<never>((_, reject) => {
+      failRead = reject;
+    });
+    const next = vi.fn(() => pending);
+    const close = vi.fn(() => pending);
+    const source = { [Symbol.asyncIterator]: () => ({ next, return: close }) };
+    const result = collectEvents(source, { signal: controller.signal });
+
+    try {
+      expect(next).toHaveBeenCalledOnce();
+      controller.abort(reason);
+      // A blocked source cannot make progress until the test releases it below.
+      await expect(Promise.race([result, setImmediate()])).rejects.toBe(reason);
+      expect(close).toHaveBeenCalledOnce();
+      expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    } finally {
+      failRead(new Error("late source failure"));
+      await result.catch(() => undefined);
+    }
+  });
+
+  it.each(["web", "iterable"])("discards buffered %s frames after abort", async (kind) => {
+    const controller = new AbortController();
+    const chunk = "data: first\n\ndata: second\n\n";
+    async function* chunks() {
+      yield chunk;
+    }
+    const source = kind === "web" ? streamFromChunks([chunk]) : chunks();
+    const frames = parseSseStream(source, { signal: controller.signal })[Symbol.asyncIterator]();
+    expect((await frames.next()).value).toEqual({ data: "first" });
+    controller.abort("stop");
+    await expect(frames.next()).rejects.toMatchObject({ name: "AbortError", message: "stop" });
+    if (source instanceof ReadableStream) expect(source.locked).toBe(false);
+  });
+
+  it.each(["", "\n:ignored\n\n"])("stops at a comment that cancels the stream (%j)", async (tail) => {
+    const controller = new AbortController();
+    const reason = new Error("stop at comment");
+    const stream = streamFromChunks(["data: pending\n:stop" + tail]);
+    const onComment = vi.fn(() => controller.abort(reason));
+    await expect(
+      collectEvents(stream, { signal: controller.signal, onComment }),
+    ).rejects.toBe(reason);
+    expect(onComment).toHaveBeenCalledOnce();
+    expect(stream.locked).toBe(false);
+  });
+
+  it("preserves the abort reason even if iterator.return throws synchronously", async () => {
+    const controller = new AbortController();
+    const reason = new Error("stop");
+    const source = {
+      [Symbol.asyncIterator]: () => ({
+        async next() {
+          controller.abort(reason);
+          return { done: false as const, value: "data: late\n\n" };
+        },
+        return(): never {
+          throw new Error("cleanup failed");
+        },
+      }),
+    };
+    await expect(collectEvents(source, { signal: controller.signal })).rejects.toBe(reason);
+  });
+
+  it("awaits iterator cleanup when the consumer breaks without aborting", async () => {
+    const controller = new AbortController();
+    let closed = false;
+    async function* chunks() {
+      try {
+        yield "data: one\n\ndata: two\n\n";
+      } finally {
+        await setImmediate();
+        closed = true;
+      }
+    }
+    for await (const event of parseSseStream(chunks(), { signal: controller.signal })) {
+      expect(event.data).toBe("one");
+      break;
+    }
+    expect(closed).toBe(true);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+  });
+
+  it("finishes a multi-chunk iterable normally and detaches abort listeners", async () => {
+    const controller = new AbortController();
+    async function* chunks() {
+      for (let i = 0; i < 20; i++) {
+        expect(getEventListeners(controller.signal, "abort").length).toBeLessThanOrEqual(1);
+        yield "data: " + i + "\n\n";
+      }
+      yield "data: end";
+    }
+    const events = await collectEvents(chunks(), { signal: controller.signal });
+    expect(events).toHaveLength(21);
+    expect(events.at(-1)).toEqual({ data: "end" });
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
   });
 });

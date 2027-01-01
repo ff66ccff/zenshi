@@ -15,6 +15,7 @@ export interface SseEvent {
 }
 
 export interface ParseSseOptions {
+  /** Stop pending reads and buffered events without waiting for source cleanup. */
   readonly signal?: AbortSignal;
   /** Optional callback invoked for SSE comment lines (`:keep-alive`, etc.). */
   readonly onComment?: (comment: string) => void;
@@ -32,6 +33,12 @@ function createAbortError(signal: AbortSignal): Error {
   const err = new Error(typeof reason === "string" ? reason : "SSE stream aborted");
   err.name = "AbortError";
   return err;
+}
+
+function checkAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
 }
 
 function isReadableStream(source: SseSource): source is ReadableStream<Uint8Array> {
@@ -219,6 +226,40 @@ export class SseDecoder {
   }
 }
 
+function openSseSource(source: SseSource, signal?: AbortSignal) {
+  if (isReadableStream(source)) {
+    const reader = source.getReader();
+    return {
+      read: () => reader.read(),
+      close() {
+        try {
+          return reader.cancel(signal?.reason);
+        } finally {
+          reader.releaseLock();
+        }
+      },
+    };
+  }
+
+  const iterator = source[Symbol.asyncIterator]();
+  // Async generators can queue return() behind a blocked next(). Keep only the
+  // current read interruptible, without adding a listener for every chunk.
+  let rejectRead: ((error: Error) => void) | undefined;
+  return {
+    read() {
+      if (!signal) return iterator.next();
+      return new Promise<IteratorResult<Uint8Array | string>>((resolve, reject) => {
+        rejectRead = reject;
+        Promise.resolve(iterator.next()).then(resolve, reject);
+      });
+    },
+    close() {
+      if (signal?.aborted) rejectRead?.(createAbortError(signal));
+      return iterator.return?.();
+    },
+  };
+}
+
 /**
  * Parse an SSE stream from a Web `ReadableStream<Uint8Array>` or any async iterable
  * of `Uint8Array | string` chunks into typed `SseEvent` frames.
@@ -228,78 +269,52 @@ export async function* parseSseStream(
   options?: ParseSseOptions,
 ): AsyncIterable<SseEvent> {
   const signal = options?.signal;
-  if (signal?.aborted) {
-    throw createAbortError(signal);
-  }
+  checkAborted(signal);
 
+  const onComment = options?.onComment;
   const decoder = new SseDecoder(
-    options?.onComment ? { onComment: options.onComment } : undefined,
+    onComment
+      ? {
+          onComment(comment) {
+            onComment(comment);
+            checkAborted(signal);
+          },
+        }
+      : undefined,
   );
 
-  if (isReadableStream(source)) {
-    const reader = source.getReader();
-    const onAbort = (): void => {
-      void reader.cancel(signal?.reason).catch(() => undefined);
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-
+  const input = openSseSource(source, signal);
+  const close = async (): Promise<void> => {
     try {
-      while (true) {
-        if (signal?.aborted) {
-          throw createAbortError(signal);
-        }
-        const { done, value } = await reader.read();
-        if (signal?.aborted) {
-          throw createAbortError(signal);
-        }
-        if (done) {
-          break;
-        }
-        if (value) {
-          for (const evt of decoder.push(value)) {
-            yield evt;
-          }
-        }
-      }
-      for (const evt of decoder.flush()) {
-        yield evt;
-      }
-    } finally {
-      signal?.removeEventListener("abort", onAbort);
-      try {
-        await reader.cancel().catch(() => undefined);
-      } finally {
-        reader.releaseLock();
-      }
+      await input.close();
+    } catch {
+      // Best-effort cleanup must preserve the original read or abort error.
     }
-    return;
+  };
+  const onAbort = (): void => {
+    void close();
+  };
+  // Acquiring a user-supplied iterator can itself trigger cancellation.
+  if (signal?.aborted) {
+    void close();
+    throw createAbortError(signal);
   }
-
-  // Generic AsyncIterable<Uint8Array | string> path.
-  const iterator = source[Symbol.asyncIterator]();
+  signal?.addEventListener("abort", onAbort, { once: true });
   try {
     while (true) {
-      if (signal?.aborted) {
-        throw createAbortError(signal);
-      }
-      const next = await iterator.next();
-      if (signal?.aborted) {
-        throw createAbortError(signal);
-      }
-      if (next.done) {
-        break;
-      }
-      for (const evt of decoder.push(next.value)) {
+      const next = await input.read();
+      checkAborted(signal);
+      const events = next.done ? decoder.flush() : decoder.push(next.value);
+      for (const evt of events) {
         yield evt;
+        checkAborted(signal);
       }
-    }
-    for (const evt of decoder.flush()) {
-      yield evt;
+      if (next.done) break;
     }
   } finally {
-    if (typeof iterator.return === "function") {
-      await iterator.return().catch(() => undefined);
-    }
+    signal?.removeEventListener("abort", onAbort);
+    // Abort already started cleanup, which may itself be waiting on the source.
+    if (!signal?.aborted) await close();
   }
 }
 
