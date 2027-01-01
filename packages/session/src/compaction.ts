@@ -1375,7 +1375,7 @@ function computeUnsafeCutMask(messages: readonly MessageEntry[]): Uint8Array {
   const count = messages.length;
   const unsafe = new Uint8Array(count);
   const diff = new Int32Array(count + 1);
-  const callIndexById = new Map<string, number>();
+  const callsById = new Map<string, { index: number; answered: boolean }>();
 
   for (let i = 0; i < count; i += 1) {
     const msg = messages[i];
@@ -1387,20 +1387,26 @@ function computeUnsafeCutMask(messages: readonly MessageEntry[]): Uint8Array {
       unsafe[i] = 1;
     }
 
-    for (const callId of extractToolCallIds(msg)) {
-      if (!callIndexById.has(callId)) {
-        callIndexById.set(callId, i);
-      }
-    }
-
+    // A message can answer a previous call and issue another with the same ID.
+    // Match results first so that the new call cannot hide the preceding span.
     for (const resultId of extractToolResultIds(msg)) {
-      const callIdx = callIndexById.get(resultId);
-      if (callIdx !== undefined && callIdx < i) {
-        // Forbid every cut index k in (callIdx, i] so call and result stay on the same side.
-        const start = callIdx + 1;
+      const call = callsById.get(resultId);
+      if (call !== undefined) {
+        call.answered = true;
+        // Forbid every cut after the call through this result, inclusive.
+        const start = call.index + 1;
         const endExclusive = i + 1;
         diff[start] = (diff[start] ?? 0) + 1;
         diff[endExclusive] = (diff[endExclusive] ?? 0) - 1;
+      }
+    }
+
+    for (const callId of extractToolCallIds(msg)) {
+      // Providers can reuse index-based IDs across turns. Until a result arrives,
+      // duplicate IDs are ambiguous, so keep the earliest outstanding call.
+      const previous = callsById.get(callId);
+      if (previous === undefined || previous.answered) {
+        callsById.set(callId, { index: i, answered: false });
       }
     }
   }

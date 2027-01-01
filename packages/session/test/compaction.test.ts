@@ -8,6 +8,7 @@ import {
   SessionTree,
   type MessageEntry,
   buildAnchorIndex,
+  buildSessionContext,
   computeCompactionPolicy,
   computePrefixHash,
   createCompactionEntry,
@@ -292,6 +293,70 @@ describe("Compaction cut-point safety and iterative compaction", () => {
     expect(cut.entriesToSummarize.map((e) => e.id)).toEqual(["u1", "a1", "tr1"]);
     expect(cut.keptEntries.map((e) => e.id)).toEqual(["a2", "tr2", "a3"]);
     assertNoSplitToolPairs(cut.entriesToSummarize, cut.keptEntries);
+  });
+
+  it("retains the latest tool exchange when a provider reuses a fallback call ID", async () => {
+    const call = { id: "call_0", name: "read", arguments: { path: "file.ts" } };
+    const first = msg("a1", null, "assistant", "", { toolCalls: [call] });
+    const oldResult = msg("r1", "a1", "tool_result", "old", { toolCallId: call.id });
+    const second = msg("a2", "r1", "assistant", "", { toolCalls: [call] });
+    const newResult = msg("r2", "a2", "tool_result", "new", { toolCallId: call.id });
+    const tree = new SessionTree({
+      header: createSessionHeader({ cwd: "/project" }),
+      entries: [first, oldResult, second, newResult],
+    });
+
+    const result = await runCompaction(tree.getBranch(), () => "First read complete.", {
+      keepRecentTokens: 1,
+      allowFullCompaction: true,
+    });
+    expect(result?.preparation.entriesToSummarize).toEqual([first, oldResult]);
+    tree.append(result!.entry);
+    expect(buildSessionContext(tree).messages).toMatchObject([
+      { isCompactionSummary: true },
+      { role: "assistant", toolCalls: [call] },
+      { role: "tool_result", toolCallId: call.id, content: newResult.content },
+    ]);
+  });
+
+  it("keeps a reused inline call with its late result across a parallel batch", () => {
+    const call = { type: "tool_call", id: "call_0", name: "read", arguments: {} } as const;
+    const result = { type: "tool_result", toolCallId: call.id, content: "ok" } as const;
+    const first = { ...msg("a1", null, "assistant", ""), content: [call] };
+    const oldResult = { ...msg("r1", "a1", "user", ""), content: [result] };
+    const second = {
+      ...msg("a2", "r1", "assistant", ""),
+      content: [call, { ...call, id: "call_1" }],
+    };
+    const otherResult = msg("r2", "a2", "tool_result", "ok", { toolCallId: "call_1" });
+    const steer = msg("u", "r2", "user", "Continue");
+    const lateResult = { ...msg("r3", "u", "tool_result", ""), content: [result] };
+
+    const cut = findCompactionCutPoint([first, oldResult, second, otherResult, steer, lateResult], {
+      estimateMessageTokens: () => 1,
+      keepRecentTokens: 2,
+      preferUserBoundary: true,
+    });
+    expect(cut.entriesToSummarize).toEqual([first, oldResult]);
+    expect(cut.keptEntries).toEqual([second, otherResult, steer, lateResult]);
+  });
+
+  it.each([false, true])("keeps overlapping calls together (inline reply: %s)", (withReply) => {
+    const call = { type: "tool_call", id: "call_0", name: "read", arguments: {} } as const;
+    const reply = { type: "tool_result", toolCallId: call.id, content: "first" } as const;
+    const old = { ...msg("a0", null, "assistant", ""), content: [call] };
+    const done = msg("r0", "a0", "tool_result", "old", { toolCallId: call.id });
+    const first = { ...msg("a1", "r0", "assistant", ""), content: [call] };
+    const steer = msg("u", "a1", "user", "Continue");
+    const next = {
+      ...msg("a2", "u", "assistant", ""),
+      content: withReply ? [reply, call] : [call],
+    };
+    const last = msg("r2", "a2", "tool_result", "second", { toolCallId: call.id });
+
+    const cut = findCompactionCutPoint([old, done, first, steer, next, last], 0);
+    expect(cut.keptEntries).toEqual([first, steer, next, last]);
+    expect(cut.entriesToSummarize).toEqual([old, done]);
   });
 
   it("handles preferUserBoundary, giant leading messages, within_keep_budget, and no_safe_cut_point", () => {
