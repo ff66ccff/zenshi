@@ -314,6 +314,34 @@ describe("SessionStore persistence and crash recovery", () => {
     expect(recovered.getBranch().map((e) => e.id)).toEqual([m1.id, "child001"]);
   });
 
+  it("keeps descendants of a bookmark whose target was lost during recovery", async () => {
+    const filePath = path.join(tmpDir, "lost-target.jsonl");
+    const store = await SessionStore.create({ filePath, cwd: tmpDir });
+    const root = await store.appendMessage({ role: "user", content: [] });
+    const valid = await store.appendBranchLabel(root.id, "review");
+    await store.close();
+
+    const bookmark = { ...valid, id: "bookmark", parentId: valid.id, targetId: "lost" };
+    const child = { ...root, id: "child", parentId: bookmark.id };
+    const lines = [{ id: "lost" }, bookmark, child].map((entry) => JSON.stringify(entry));
+    await appendFile(filePath, `${lines.join("\n")}\n`);
+    const before = await readFile(filePath);
+
+    const recovered = await SessionStore.open(filePath);
+    try {
+      expect(recovered.getRecoveryWarnings().map((w) => w.code)).toEqual([
+        "MALFORMED_MIDFILE_LINE",
+      ]);
+      expect(recovered.getBranch()).toEqual([root, valid, bookmark, child]);
+      const tree = recovered.getSessionTree();
+      expect(tree.resolveLabel("review")).toBe(root.id);
+      expect(tree.getAllLabels()).toEqual(new Map([[root.id, "review"]]));
+    } finally {
+      await recovered.close();
+    }
+    expect(await readFile(filePath)).toEqual(before);
+  });
+
   it("tolerates UTF-8 BOM, CRLF line endings, and missing final newline on reload", async () => {
     const filePath = path.join(tmpDir, "bom-crlf.jsonl");
     const header = JSON.stringify({

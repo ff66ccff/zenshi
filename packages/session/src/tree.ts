@@ -157,7 +157,7 @@ export class SessionTree {
   }
 
   /**
-   * Returns a read-only map of all currently active `entryId -> label` bookmarks.
+   * Returns active `entryId -> label` bookmarks in order of their latest assignment.
    */
   getAllLabels(): ReadonlyMap<string, string> {
     return new Map(this.#labelsByTarget);
@@ -423,6 +423,16 @@ export class SessionTree {
       );
     }
 
+    // Replay can lose a target to corruption. Keep the record for its children,
+    // but index only targets that existed before this entry, as prepareEntry requires.
+    if (entry.kind === "branch_label" && this.#byId.has(entry.targetId)) {
+      // Reinsert so resolveLabel sees the latest assignment last in Map order.
+      this.#labelsByTarget.delete(entry.targetId);
+      if (entry.label !== null && entry.label.trim().length > 0) {
+        this.#labelsByTarget.set(entry.targetId, entry.label);
+      }
+    }
+
     this.#orderedEntries.push(entry);
     this.#byId.set(entry.id, entry);
 
@@ -435,14 +445,6 @@ export class SessionTree {
 
     if (!this.#childrenByParent.has(entry.id)) {
       this.#childrenByParent.set(entry.id, []);
-    }
-
-    if (entry.kind === "branch_label") {
-      if (entry.label === null || entry.label.trim().length === 0) {
-        this.#labelsByTarget.delete(entry.targetId);
-      } else {
-        this.#labelsByTarget.set(entry.targetId, entry.label);
-      }
     }
 
     this.#leafId = entry.id;

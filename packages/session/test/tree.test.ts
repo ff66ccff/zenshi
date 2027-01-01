@@ -172,6 +172,40 @@ describe("SessionTree branching, forkAt, labels, and tree queries", () => {
     expect(tree.getAllLabels().get(u1.id)).toBe("root-prompt");
   });
 
+  it("resolves a shared name by the latest assignment across branches and after replay", () => {
+    const tree = makeTree();
+    const first = tree.append({ kind: "message", role: "user", content: [] });
+    tree.append({ kind: "branch_label", targetId: first.id, label: "draft" });
+    tree.forkAt(null);
+    const second = tree.append({ kind: "message", role: "user", content: [] });
+    tree.append({ kind: "branch_label", targetId: second.id, label: "review" });
+    tree.append({ kind: "branch_label", targetId: first.id, label: "review" });
+
+    const replayed = new SessionTree({ header: tree.getHeader(), entries: tree.getEntries() });
+    for (const current of [tree, replayed]) {
+      expect(current.resolveLabel("draft")).toBeNull();
+      expect(current.resolveLabel("review")).toBe(first.id);
+      current.append({ kind: "branch_label", targetId: first.id, label: null });
+      expect(current.resolveLabel("review")).toBe(second.id);
+    }
+  });
+
+  it.each(["self", "future"])("skips a %s reference when indexing bookmarks", (targetId) => {
+    const tree = new SessionTree({
+      header: createSessionHeader({ cwd: "." }),
+      entries: [
+        { kind: "branch_label", id: "self", parentId: null, timestamp: 1, targetId, label: "early" },
+        { kind: "message", id: "future", parentId: "self", timestamp: 2, role: "user", content: [] },
+      ],
+    });
+
+    expect(tree.getBranch().map((entry) => entry.id)).toEqual(["self", "future"]);
+    expect(tree.getLabel(targetId)).toBeNull();
+    expect(tree.resolveLabel("early")).toBeNull();
+    tree.append({ kind: "branch_label", targetId, label: "valid" });
+    expect(tree.resolveLabel("valid")).toBe(targetId);
+  });
+
   it("throws typed errors on missing entries, duplicate IDs, and invalid parent links", () => {
     const tree = makeTree();
     const u1 = tree.append({
