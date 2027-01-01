@@ -105,6 +105,15 @@ const router = new SmartRouter({
 - **TTFT & Overall Timeouts:** Stalled streams trigger `TtftTimeoutError` or `RequestTimeoutError`, allowing `executeWithFailover()` to seamlessly hop to the next healthy candidate before the first token is emitted.
 - **No-Duplicate Guarantee:** Once downstream tokens have already streamed to the caller, failover avoids re-emitting duplicate partial outputs and emits a structured error event instead.
 
+### Hosted Responses jobs
+
+A hosted persistent OpenAI Responses request may return JSON even when streaming was requested.
+For a `queued` or `in_progress` snapshot, SmartRouter polls the same endpoint by job ID.
+It ignores partial JSON output and usage until the job finishes, so tools and text arrive only once.
+A pending JSON snapshot without a usable ID returns `INVALID_RESPONSE`.
+Failed jobs produce an error. Cancelled jobs keep their usage and stop reason and discard unfinished output.
+Ordinary requests and client-clock mode do not start this polling path.
+
 ---
 
 ## Optional Local Loopback HTTP Gateway

@@ -355,43 +355,13 @@ export async function* pollBackgroundResponse(
     const status = asString(body.status)?.toLowerCase() ?? "";
     options.onStatus?.(status);
 
-    if (status === "completed" || status === "incomplete") {
-      const events = openaiResponsesTranslator.decodeJsonResponse(body, decodeCtx);
-      for (const ev of events) {
-        yield ev;
-      }
-      return;
-    }
-
-    if (status === "cancelled") {
-      const responseId = asString(body.id) ?? options.responseId;
-      const model = asString(body.model) ?? options.model;
-      const usage = parseResponsesUsage(body.usage, decodeCtx);
-      if (usage) {
-        yield { type: "usage", usage };
-      }
-      yield {
-        type: "done",
-        stopReason: "cancelled",
-        ...(usage ? { usage } : {}),
-        ...(responseId ? { responseId } : {}),
-        ...(model ? { model } : {}),
-      };
-      return;
-    }
-
-    if (status === "failed") {
-      const errObj = isRecord(body.error) ? body.error : undefined;
-      const code = asString(errObj?.code) ?? asString(errObj?.type) ?? "RESPONSES_ERROR";
-      const message = asString(errObj?.message) ?? "Background response failed";
-      yield {
-        type: "error",
-        error: {
-          code,
-          message,
-          retryable: false,
-        },
-      };
+    if (
+      status === "completed" ||
+      status === "incomplete" ||
+      status === "cancelled" ||
+      status === "failed"
+    ) {
+      yield* decodeBackgroundResult(body, status, decodeCtx, options.responseId);
       return;
     }
 
@@ -435,6 +405,70 @@ function parseResponsesUsage(raw: unknown, ctx?: DecodeStreamContext): TokenUsag
   const reasoningTokens = asNumber(outputDetails?.reasoning_tokens) ?? 0;
 
   return createTokenUsage({ input, output, cacheRead, cacheWrite: 0, reasoningTokens }, ctx?.pricing);
+}
+
+function decodeBackgroundResult(
+  body: Record<string, unknown>,
+  status: string | undefined,
+  ctx: DecodeStreamContext,
+  fallbackId?: string,
+): StreamEvent[] {
+  if (status === "failed") {
+    const error = isRecord(body.error) ? body.error : undefined;
+    return [
+      {
+        type: "error",
+        error: {
+          code: asString(error?.code) ?? asString(error?.type) ?? "RESPONSES_ERROR",
+          message: asString(error?.message) ?? "Background response failed",
+          retryable: false,
+        },
+      },
+    ];
+  }
+  if (status === "cancelled") {
+    // Keep usage and the stop reason, but never forward an unfinished tool call.
+    return openaiResponsesTranslator.decodeJsonResponse(
+      { ...body, id: asString(body.id) ?? fallbackId, output: [] },
+      ctx,
+    );
+  }
+  return openaiResponsesTranslator.decodeJsonResponse(body, ctx);
+}
+
+/** A hosted POST can return a job snapshot even when streaming was requested. */
+export function decodePersistentResponsesJson(
+  body: unknown,
+  ctx: ResponsesDecodeStreamContext,
+): AsyncIterable<StreamEvent> | StreamEvent[] {
+  if (!isRecord(body)) return openaiResponsesTranslator.decodeJsonResponse(body, ctx);
+  const status = asString(body.status)?.toLowerCase();
+  if (status !== "queued" && status !== "in_progress") {
+    return decodeBackgroundResult(body, status, ctx);
+  }
+
+  const responseId = asString(body.id)?.trim();
+  if (!ctx.baseUrl || !responseId || responseId === "." || responseId === "..") {
+    return [
+      {
+        type: "error",
+        error: {
+          code: "INVALID_RESPONSE",
+          message: "Cannot retrieve a pending background response without a valid base URL and ID",
+          retryable: false,
+        },
+      },
+    ];
+  }
+
+  // The terminal snapshot includes the full output, including any tool arguments.
+  const model = asString(body.model) ?? ctx.model;
+  return pollBackgroundResponse({
+    ...ctx,
+    baseUrl: ctx.baseUrl,
+    responseId,
+    ...(model !== undefined ? { model } : {}),
+  });
 }
 
 function encodeInputItems(req: GenerationRequest): Record<string, unknown>[] {

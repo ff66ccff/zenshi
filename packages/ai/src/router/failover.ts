@@ -24,6 +24,7 @@ import type { RouteTelemetryBus } from "../telemetry.js";
 import { getTranslator } from "../translators/index.js";
 import {
   classifyResponsesPersistentReject,
+  decodePersistentResponsesJson,
   hasClientClockTool,
   type ResponsesDecodeStreamContext,
 } from "../translators/openai-responses.js";
@@ -1028,16 +1029,13 @@ export async function* executeWithFailover(
             : {}),
         };
 
-        let eventStream: AsyncIterable<StreamEvent>;
+        let eventStream: AsyncIterable<StreamEvent> | StreamEvent[];
         const isBufferedJson = contentType.includes("application/json") || !response.body;
         if (isBufferedJson) {
           const jsonBody: unknown = await response.json();
-          const decodedEvents = translator.decodeJsonResponse(jsonBody, decodeCtx);
-          eventStream = (async function* () {
-            for (const ev of decodedEvents) {
-              yield ev;
-            }
-          })();
+          eventStream = decodeCtx.persistentReasoning
+            ? decodePersistentResponsesJson(jsonBody, decodeCtx)
+            : translator.decodeJsonResponse(jsonBody, decodeCtx);
         } else {
           const rawSseStream = parseSseStream(response.body, {
             signal: attemptController.signal,
@@ -1054,6 +1052,11 @@ export async function* executeWithFailover(
         }
 
         for await (const event of eventStream) {
+          // Polling reports ABORTED for both caller cancellation and router timeouts.
+          // Let the attempt handler classify the original cause before scoring the endpoint.
+          if (isBufferedJson && decodeCtx.persistentReasoning) {
+            attemptController.signal.throwIfAborted();
+          }
           if (event.type === "error") {
             const allowMidStreamRecovery = Boolean(
               retryPolicy && retryPolicy.mode !== "off",
