@@ -306,45 +306,33 @@ export class SwarmRuntime {
     this.pumpWaitQueue();
   }
 
-  private scheduleCooldownWake(now = Date.now()): void {
+  private pumpWaitQueue(now = Date.now()): void {
     if (this.cooldownWakeTimer !== undefined) {
       clearTimeout(this.cooldownWakeTimer);
       this.cooldownWakeTimer = undefined;
     }
-    let earliest = Number.POSITIVE_INFINITY;
-    for (const waiter of this.workerWaitQueue) {
-      const throttle = this.modelThrottles.get(waiter.modelKey);
-      if (throttle && throttle.cooldownUntil > now && throttle.cooldownUntil < earliest) {
-        earliest = throttle.cooldownUntil;
-      }
-    }
-    if (!Number.isFinite(earliest)) return;
-    const delayMs = Math.max(10, earliest - now);
-    this.cooldownWakeTimer = setTimeout(() => {
-      this.cooldownWakeTimer = undefined;
-      this.pumpWaitQueue();
-    }, delayMs);
-    this.cooldownWakeTimer.unref?.();
-  }
 
-  private pumpWaitQueue(): void {
-    const now = Date.now();
+    // A deadline may have passed before its timer ran. Dispatch ready waiters
+    // in queue order before replacing that timer with a later model's wake.
+    let earliest = Number.POSITIVE_INFINITY;
     let i = 0;
     while (i < this.workerWaitQueue.length) {
       const waiter = this.workerWaitQueue[i]!;
-      if (waiter.signal.aborted) {
+      if (waiter.signal.aborted || this.canAcquireSlot(waiter.modelKey, now)) {
         this.workerWaitQueue.splice(i, 1);
         waiter.wake();
         continue;
       }
-      if (this.canAcquireSlot(waiter.modelKey, now)) {
-        this.workerWaitQueue.splice(i, 1);
-        waiter.wake();
-        continue;
-      }
+      const deadline = this.modelThrottles.get(waiter.modelKey)?.cooldownUntil;
+      if (deadline !== undefined && deadline > now) earliest = Math.min(earliest, deadline);
       i += 1;
     }
-    this.scheduleCooldownWake(now);
+    if (!Number.isFinite(earliest)) return;
+    this.cooldownWakeTimer = setTimeout(() => {
+      this.cooldownWakeTimer = undefined;
+      this.pumpWaitQueue();
+    }, Math.max(10, earliest - now));
+    this.cooldownWakeTimer.unref?.();
   }
 
   private recordModelRateLimit(modelKey: string, errorText: string): boolean {
@@ -367,7 +355,7 @@ export class SwarmRuntime {
       consecutiveSuccesses: 0,
       peakObserved: Math.max(observed, activeNow, 1),
     });
-    this.scheduleCooldownWake(now);
+    this.pumpWaitQueue(now);
     return true;
   }
 
@@ -535,7 +523,7 @@ export class SwarmRuntime {
 
     const acquireWorkerSlot = async (): Promise<boolean> => {
       if (controller.signal.aborted) return false;
-      if (this.canAcquireSlot(modelKey)) {
+      if (this.workerWaitQueue.length === 0 && this.canAcquireSlot(modelKey)) {
         this.reserveSlot(modelKey);
         return true;
       }
@@ -555,12 +543,16 @@ export class SwarmRuntime {
         };
         const onAbort = (): void => {
           const idx = this.workerWaitQueue.indexOf(waiter);
-          if (idx >= 0) this.workerWaitQueue.splice(idx, 1);
+          if (idx >= 0) {
+            this.workerWaitQueue.splice(idx, 1);
+            // Removing a waiter cannot free a slot. Only a pending wake can change.
+            if (this.cooldownWakeTimer !== undefined) this.pumpWaitQueue();
+          }
           resolve(false);
         };
         this.workerWaitQueue.push(waiter);
         controller.signal.addEventListener("abort", onAbort, { once: true });
-        this.scheduleCooldownWake();
+        this.pumpWaitQueue();
       });
     };
 
