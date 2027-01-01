@@ -49,6 +49,7 @@ import type {
   ToolCallBlock,
 } from "../../../shared/contracts.js";
 import { TurnErrorNoticeCard } from "./TurnErrorNoticeCard.js";
+import { syncChatScroll } from "./chat-scroll.js";
 import { copyTextToClipboard } from "../../lib/clipboard.js";
 import { formatLocalizedRelativeTime, useI18n } from "../../lib/i18n.js";
 import { formatShortcut } from "../../lib/shortcuts.js";
@@ -5578,7 +5579,7 @@ export const ChatCanvas = memo(function ChatCanvas({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const lastSessionIdRef = useRef<string | null>(null);
-  const stickToBottomRef = useRef(true);
+  const pinnedTopRef = useRef<number | null>(0);
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const copiedMsgTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -5667,57 +5668,33 @@ export const ChatCanvas = memo(function ChatCanvas({
         ? { maxWidth: "920px" }
         : { maxWidth: "var(--zenshi-col-max)" };
 
+  const syncScroll = useCallback((reason: "scroll" | "layout" | "jump") => {
+    const el = scrollRef.current;
+    if (!el) return;
+    pinnedTopRef.current = syncChatScroll(el, pinnedTopRef.current, reason);
+    setShowScrollBottomBtn(pinnedTopRef.current === null);
+  }, []);
+
   // Jump immediately to the latest message whenever switching sessions
   useLayoutEffect(() => {
-    const el = scrollRef.current;
     const currentId = session?.summary.id ?? null;
-    if (!el || currentId === lastSessionIdRef.current) return;
+    if (currentId === lastSessionIdRef.current) return;
     lastSessionIdRef.current = currentId;
-    stickToBottomRef.current = true;
-    setShowScrollBottomBtn(false);
-    el.scrollTop = el.scrollHeight;
-    let rafId = 0;
-    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      rafId = window.requestAnimationFrame(() => {
-        if (scrollRef.current && stickToBottomRef.current) {
-          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-        }
-      });
-    }
-    return () => {
-      if (rafId && typeof window !== "undefined") {
-        window.cancelAnimationFrame(rafId);
-      }
-    };
-  }, [session?.summary.id]);
+    syncScroll("jump");
+    const frame = window.requestAnimationFrame(() => syncScroll("layout"));
+    return () => window.cancelAnimationFrame(frame);
+  }, [session?.summary.id, syncScroll]);
   void savedScrollTop;
 
-  // Force-scroll to bottom immediately whenever the user submits a message (prompt, steer, or followUp)
+  // Prompt, steer and follow-up submissions resume following immediately.
   useLayoutEffect(() => {
-    if (!scrollToBottomNonce || scrollToBottomNonce <= 0) return;
-    const el = scrollRef.current;
-    stickToBottomRef.current = true;
-    setShowScrollBottomBtn(false);
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-    let raf1 = 0;
-    let raf2 = 0;
-    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      raf1 = window.requestAnimationFrame(() => {
-        if (scrollRef.current) {
-          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-        }
-        raf2 = window.requestAnimationFrame(() => {
-          if (scrollRef.current) {
-            scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-          }
-        });
-      });
-    }
-    return () => {
-      if (raf1 && typeof window !== "undefined") window.cancelAnimationFrame(raf1);
-      if (raf2 && typeof window !== "undefined") window.cancelAnimationFrame(raf2);
-    };
+    if (scrollToBottomNonce <= 0) return;
+    syncScroll("jump");
+    let frame = window.requestAnimationFrame(() => {
+      syncScroll("layout");
+      frame = window.requestAnimationFrame(() => syncScroll("layout"));
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [scrollToBottomNonce]);
 
   // Auto-follow streaming output when user is near the bottom
@@ -5733,10 +5710,9 @@ export const ChatCanvas = memo(function ChatCanvas({
   const queuedCount = session?.queuedTurns.length ?? 0;
 
   useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || !stickToBottomRef.current) return;
-    el.scrollTop = el.scrollHeight;
+    syncScroll("layout");
   }, [
+    syncScroll,
     session?.summary.id,
     messageCount,
     lastContentLen,
@@ -5748,41 +5724,23 @@ export const ChatCanvas = memo(function ChatCanvas({
     pendingQuestions.length,
   ]);
 
-  const syncScrollBottomIndicator = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el || !session) return;
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distFromBottom < 72;
-    stickToBottomRef.current = nearBottom;
-    setShowScrollBottomBtn(!nearBottom && (session.messages.length ?? 0) > 0);
-  }, [session]);
-
-  // Recompute scroll-to-bottom visibility whenever inner transcript height changes.
-  // When already pinned near the bottom (e.g. expanding a Steps card or tool block),
-  // keep following the bottom edge so the newly revealed items stay visible instead
-  // of prematurely detaching and popping up the scroll-down button.
+  // Observe late layout changes (e.g. tool output, images and viewport resizes).
+  // The transcript element only mounts when the first message appears.
+  const hasMessages = messageCount > 0;
   useEffect(() => {
     const scroller = scrollRef.current;
-    const inner = contentRef.current;
     if (!scroller || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => {
-      if (stickToBottomRef.current) {
-        scroller.scrollTop = scroller.scrollHeight;
-        setShowScrollBottomBtn(false);
-        return;
-      }
-      syncScrollBottomIndicator();
-    });
+    const ro = new ResizeObserver(() => syncScroll("layout"));
     ro.observe(scroller);
-    if (inner) ro.observe(inner);
+    if (contentRef.current) ro.observe(contentRef.current);
     return () => ro.disconnect();
-  }, [syncScrollBottomIndicator, messageCount]);
+  }, [syncScroll, hasMessages]);
 
   const handleScroll = () => {
     if (selectionPill) setSelectionPill(null);
     const el = scrollRef.current;
     if (!el || !session) return;
-    syncScrollBottomIndicator();
+    syncScroll("scroll");
     onScrollPositionChange(session.summary.id, el.scrollTop);
   };
 
@@ -5906,11 +5864,6 @@ export const ChatCanvas = memo(function ChatCanvas({
         onScroll={handleScroll}
         onMouseUp={() => setTimeout(updateSelectionPill, 20)}
         onKeyUp={updateSelectionPill}
-        onWheel={(e) => {
-          if (e.deltaY < -4) {
-            stickToBottomRef.current = false;
-          }
-        }}
         className="relative flex min-h-0 flex-1 flex-col overflow-y-auto bg-transparent"
         data-testid="conversation-view"
       >
@@ -6298,7 +6251,7 @@ export const ChatCanvas = memo(function ChatCanvas({
             onClick={() => {
               const el = scrollRef.current;
               if (!el) return;
-              stickToBottomRef.current = true;
+              pinnedTopRef.current = el.scrollTop;
               setShowScrollBottomBtn(false);
               el.scrollTo({
                 top: el.scrollHeight,
