@@ -1,12 +1,10 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { decodeReply, isRecord, isReply } from "./rpc-response.js";
 import type {
-  JsonRpcErrorResponse,
   JsonRpcNotification,
   JsonRpcRequest,
-  JsonRpcResponse,
-  JsonRpcSuccessResponse,
   McpNotificationHandler,
   McpTransport,
 } from "./types.js";
@@ -29,14 +27,6 @@ interface PendingCall {
   readonly timer: NodeJS.Timeout;
   readonly onAbort?: () => void;
   readonly signal?: AbortSignal;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isErrorResponse(msg: JsonRpcResponse): msg is JsonRpcErrorResponse {
-  return "error" in msg;
 }
 
 /**
@@ -476,21 +466,15 @@ export class StdioMcpTransport implements McpTransport {
     if (!isRecord(parsed)) return;
 
     // JSON-RPC Response (carries id + result|error)
-    if ("id" in parsed && ("result" in parsed || "error" in parsed)) {
-      const response = parsed as unknown as JsonRpcResponse;
-      const numericId = typeof response.id === "number" ? response.id : Number(response.id);
-      const pending = this.cleanupPending(numericId);
+    if (isReply(parsed)) {
+      const pending = this.cleanupPending(parsed.id);
       if (!pending) return;
 
-      if (isErrorResponse(response)) {
-        pending.reject(
-          new Error(
-            `MCP JSON-RPC error (${response.error.code}): ${response.error.message}`,
-          ),
-        );
+      const reply = decodeReply(parsed);
+      if ("error" in reply) {
+        pending.reject(reply.error);
       } else {
-        const ok = response as JsonRpcSuccessResponse;
-        pending.resolve(ok.result);
+        pending.resolve(reply.result);
       }
       return;
     }

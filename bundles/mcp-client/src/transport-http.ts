@@ -1,27 +1,24 @@
+import { decodeReply, isRecord, isReply } from "./rpc-response.js";
 import type {
-  JsonRpcErrorResponse,
   JsonRpcNotification,
   JsonRpcRequest,
-  JsonRpcResponse,
-  JsonRpcSuccessResponse,
   McpNotificationHandler,
   McpTransport,
 } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
+function matchReply(message: unknown, expectedId: number): { result: unknown } | undefined {
+  if (!isReply(message) || message.id !== expectedId) return;
+  const reply = decodeReply(message);
+  if ("error" in reply) throw reply.error;
+  return reply;
+}
+
 export interface HttpTransportOptions {
   readonly url: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly requestTimeoutMs?: number;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isErrorResponse(msg: JsonRpcResponse): msg is JsonRpcErrorResponse {
-  return "error" in msg;
 }
 
 /**
@@ -135,7 +132,12 @@ export class StreamableHttpMcpTransport implements McpTransport {
       }
 
       const parsed: unknown = JSON.parse(bodyText);
-      return this.unwrapRpcResponse(parsed, id, method);
+      const messages: unknown[] = Array.isArray(parsed) ? parsed : [parsed];
+      for (const message of messages) {
+        const reply = matchReply(message, id);
+        if (reply) return reply.result;
+      }
+      throw new Error(`MCP HTTP response did not contain id=${id} for "${method}".`);
     } finally {
       clearTimeout(timer);
       this.inFlightControllers.delete(controller);
@@ -237,28 +239,6 @@ export class StreamableHttpMcpTransport implements McpTransport {
     return headers;
   }
 
-  private unwrapRpcResponse(parsed: unknown, expectedId: number, method: string): unknown {
-    if (Array.isArray(parsed)) {
-      const found = parsed.find(
-        (item) => isRecord(item) && Number(item["id"]) === expectedId,
-      );
-      if (!found) {
-        throw new Error(`MCP HTTP batch response did not contain id=${expectedId} for "${method}".`);
-      }
-      return this.unwrapRpcResponse(found, expectedId, method);
-    }
-
-    if (!isRecord(parsed) || (!("result" in parsed) && !("error" in parsed))) {
-      throw new Error(`Invalid JSON-RPC response payload for MCP method "${method}".`);
-    }
-
-    const rpc = parsed as unknown as JsonRpcResponse;
-    if (isErrorResponse(rpc)) {
-      throw new Error(`MCP JSON-RPC error (${rpc.error.code}): ${rpc.error.message}`);
-    }
-    return (rpc as JsonRpcSuccessResponse).result;
-  }
-
   private async consumeSseResponse(
     response: Response,
     expectedId: number,
@@ -274,19 +254,19 @@ export class StreamableHttpMcpTransport implements McpTransport {
     let buffer = "";
     let dataLines: string[] = [];
 
-    const processEvent = (): { matched: boolean; value?: unknown } => {
-      if (dataLines.length === 0) return { matched: false };
+    const processEvent = (): { result: unknown } | undefined => {
+      if (dataLines.length === 0) return;
       const rawData = dataLines.join("\n").trim();
       dataLines = [];
-      if (!rawData || rawData === "[DONE]") return { matched: false };
+      if (!rawData || rawData === "[DONE]") return;
 
       let parsed: unknown;
       try {
         parsed = JSON.parse(rawData);
       } catch {
-        return { matched: false };
+        return;
       }
-      if (!isRecord(parsed)) return { matched: false };
+      if (!isRecord(parsed)) return;
 
       // Dispatch server notifications emitted along the SSE stream
       if (typeof parsed["method"] === "string" && !("id" in parsed)) {
@@ -302,14 +282,10 @@ export class StreamableHttpMcpTransport implements McpTransport {
             // isolate observer errors
           }
         }
-        return { matched: false };
+        return;
       }
 
-      if ("id" in parsed && Number(parsed["id"]) === expectedId) {
-        return { matched: true, value: this.unwrapRpcResponse(parsed, expectedId, method) };
-      }
-
-      return { matched: false };
+      return matchReply(parsed, expectedId);
     };
 
     try {
@@ -325,10 +301,7 @@ export class StreamableHttpMcpTransport implements McpTransport {
 
           if (line === "") {
             const eventOutcome = processEvent();
-            if (eventOutcome.matched) {
-              await reader.cancel().catch(() => undefined);
-              return eventOutcome.value;
-            }
+            if (eventOutcome) return eventOutcome.result;
           } else if (line.startsWith("data:")) {
             dataLines.push(line.slice(5).trimStart());
           }
@@ -340,12 +313,12 @@ export class StreamableHttpMcpTransport implements McpTransport {
         dataLines.push(buffer.slice(5).trimStart());
       }
       const trailing = processEvent();
-      if (trailing.matched) {
-        return trailing.value;
-      }
+      if (trailing) return trailing.result;
 
       throw new Error(`MCP SSE stream for "${method}" closed before returning response id=${expectedId}.`);
     } finally {
+      // A matched error also ends the request, even if the server keeps streaming.
+      void reader.cancel().catch(() => undefined);
       reader.releaseLock();
     }
   }
