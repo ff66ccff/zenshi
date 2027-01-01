@@ -1674,11 +1674,6 @@ function estimateFrozenThinkingSeconds(
   return Math.max(1, Math.min(90, Math.round(chars / 160)));
 }
 
-const THINKING_PHASE_VERBS_INITIAL_ZH = ["正在构思", "正在拆解任务", "正在检索上下文"] as const;
-const THINKING_PHASE_VERBS_POST_TOOL_ZH = ["正在分析执行结果", "正在推演下一步", "正在核对改动"] as const;
-const THINKING_PHASE_VERBS_INITIAL_EN = ["Synthesizing", "Analyzing request", "Inspecting context"] as const;
-const THINKING_PHASE_VERBS_POST_TOOL_EN = ["Analyzing tool output", "Planning next step", "Verifying state"] as const;
-
 function renderThoughtBodyWithInlineCode(
   raw: string,
   streamerMode = false,
@@ -1925,6 +1920,10 @@ export function partitionTurnSegments(
   };
 }
 
+function activityExcerpt(text: string): string {
+  return text.length > 76 ? text.slice(0, 75).replace(/[\uD800-\uDBFF]$/, "") + "…" : text;
+}
+
 export function extractLatestThinkingHeadline(raw: string): string | null {
   if (!raw.trim()) return null;
   const lines = raw
@@ -1940,81 +1939,49 @@ export function extractLatestThinkingHeadline(raw: string): string | null {
     .filter((l) => l.length >= 4);
   const tail = lines.at(-1);
   if (!tail) return null;
-  return tail.length > 76 ? `${tail.slice(0, 75)}…` : tail;
+  return activityExcerpt(tail);
 }
 
 function ThinkingDisclosure({
   thinking,
-  isLive,
+  liveNowMs,
   startedAt,
   thinkingDurationMs,
-  phaseHint = "initial",
+  lastTool,
   streamerMode = false,
   streamerTerms,
 }: {
   readonly thinking: string;
-  readonly isLive: boolean;
-  readonly startedAt: number;
+  readonly liveNowMs?: number;
+  readonly startedAt?: number;
   readonly thinkingDurationMs?: number;
-  readonly phaseHint?: "initial" | "post-tool";
+  readonly lastTool?: ToolCallBlock;
   readonly streamerMode?: boolean;
   readonly streamerTerms?: readonly string[];
 }) {
   const { t, locale } = useI18n();
-  const isZh = locale.startsWith("zh");
-  const safeThinking = redactForStreamerMode(thinking ?? "", streamerMode);
-  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
-  const liveOriginRef = useRef<number>(
-    isLive ? Math.max(startedAt, Date.now() - 120_000) : startedAt,
-  );
-  const [liveElapsedMs, setLiveElapsedMs] = useState(() =>
-    isLive
-      ? Math.max(400, Date.now() - liveOriginRef.current)
-      : (thinkingDurationMs ?? estimateFrozenThinkingSeconds(safeThinking) * 1000),
-  );
-
-  useEffect(() => {
-    if (!isLive) {
-      if (thinkingDurationMs !== undefined) {
-        setLiveElapsedMs(thinkingDurationMs);
-      }
-      return;
-    }
-    const tick = () => {
-      setLiveElapsedMs(Math.max(400, Date.now() - liveOriginRef.current));
-    };
-    tick();
-    const timer = setInterval(tick, 1000);
-    return () => clearInterval(timer);
-  }, [isLive, thinkingDurationMs]);
-
+  const safeThinking = redactForStreamerMode(thinking, streamerMode);
+  const [expanded, setExpanded] = useState(false);
+  const [mountedAt] = useState(() => Date.now());
   const hasThoughtBody = safeThinking.trim().length > 0;
-  // Default collapsed both while streaming and after completion; click expands inline on demand.
-  const expanded = userExpanded ?? false;
+  const isLive = liveNowMs !== undefined;
+  const liveHeadline = useMemo(() => {
+    if (!isLive || streamerMode) return null;
+    if (lastTool) return lastToolActivity(lastTool, locale.startsWith("zh"));
+    return extractLatestThinkingHeadline(safeThinking);
+  }, [isLive, streamerMode, lastTool, locale, safeThinking]);
 
-  const shownSec = Math.max(1, Math.round(liveElapsedMs / 1000));
-  const verbPool = isZh
-    ? phaseHint === "post-tool"
-      ? THINKING_PHASE_VERBS_POST_TOOL_ZH
-      : THINKING_PHASE_VERBS_INITIAL_ZH
-    : phaseHint === "post-tool"
-      ? THINKING_PHASE_VERBS_POST_TOOL_EN
-      : THINKING_PHASE_VERBS_INITIAL_EN;
-  const phaseVerb = verbPool[Math.floor(liveElapsedMs / 3200) % verbPool.length]!;
-  const liveHeadline = useMemo(
-    () => (isLive ? extractLatestThinkingHeadline(safeThinking) : null),
-    [isLive, safeThinking],
-  );
-
-  const baseThinkingPrefix = isZh ? "正在思考" : "Thinking";
+  // Share the active turn's clock. A tool event without a duration can only be timed
+  // from when the waiting row appeared, never from when the command started.
   const labelText = isLive
-    ? liveHeadline
-      ? `${baseThinkingPrefix} · ${liveHeadline}`
-      : phaseHint === "post-tool"
-        ? `${baseThinkingPrefix} · ${phaseVerb}…`
-        : `${baseThinkingPrefix}…`
+    ? t("chat.thinkingLive", {
+        seconds: Math.max(0, Math.floor((liveNowMs - (startedAt ?? mountedAt)) / 1000)),
+      })
     : t("chat.thoughtDuration", {
-        seconds: formatThinkingDurationSeconds(thinkingDurationMs, shownSec),
+        seconds: formatThinkingDurationSeconds(
+          thinkingDurationMs,
+          estimateFrozenThinkingSeconds(safeThinking),
+        ),
       });
 
   return (
@@ -2022,7 +1989,7 @@ function ThinkingDisclosure({
       <button
         type="button"
         disabled={!hasThoughtBody}
-        onClick={() => setUserExpanded((prev) => !(prev ?? expanded))}
+        onClick={() => setExpanded((prev) => !prev)}
         aria-expanded={hasThoughtBody ? expanded : undefined}
         data-testid="thinking-collapsible-trigger"
         className="group/think -ml-1.5 inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-md px-1.5 text-left text-xs text-zenshi-muted outline-none transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-zenshi-primary/40 disabled:hover:bg-transparent motion-reduce:transition-none"
@@ -2030,7 +1997,10 @@ function ThinkingDisclosure({
         {isLive ? (
           <span className="zenshi-shimmer-text truncate">
             <span className="shimmer-text-mask">
-              <span className="shimmer-text-track">{labelText}</span>
+              <span className="shimmer-text-track">
+                <span className="font-mono tabular-nums">{labelText}</span>
+                {liveHeadline ? " · " + liveHeadline : null}
+              </span>
             </span>
           </span>
         ) : (
@@ -2098,11 +2068,7 @@ function stripLeadingShellEncodingBoilerplate(command: string): string {
   return rest.length > 0 ? rest : command.trim();
 }
 
-export function formatToolCallHeading(toolCall: ToolCallBlock): {
-  readonly verb: string;
-  readonly target: string;
-  readonly summary?: string;
-} {
+function toolVerb(toolCall: ToolCallBlock): string {
   const rawName = toolCall.name.trim();
   const lower = rawName.toLowerCase();
   const verb =
@@ -2127,7 +2093,15 @@ export function formatToolCallHeading(toolCall: ToolCallBlock): {
                       : lower.includes("swarm")
                         ? "Swarm"
                         : rawName;
+  return verb;
+}
 
+export function formatToolCallHeading(toolCall: ToolCallBlock): {
+  readonly verb: string;
+  readonly target: string;
+  readonly summary?: string;
+} {
+  const verb = toolVerb(toolCall);
   // Prefer clean structured primary argument from argsJson so commands/paths never show raw `command=... cwd=...`
   try {
     const parsed = JSON.parse(toolCall.argsJson) as Record<string, unknown>;
@@ -2550,7 +2524,7 @@ function ExplorationGroupBar({
 function classifyToolGroupCategory(
   tc: ToolCallBlock,
 ): "explore" | "command" | "edit" | "other" {
-  const { verb } = formatToolCallHeading(tc);
+  const verb = toolVerb(tc);
   if (isFileMutationTool(tc, verb)) return "edit";
   if (isExplorationToolVerb(verb)) return "explore";
   const lower = tc.name.trim().toLowerCase();
@@ -2566,18 +2540,75 @@ function classifyToolGroupCategory(
   return "other";
 }
 
+// The collapsed row must not echo command arguments, tool output, or fallback argsSummary.
+function toolActivityDetail(call: ToolCallBlock, verb: string): string {
+  try {
+    const args = JSON.parse(call.argsJson) as Record<string, unknown>;
+    let detail: unknown;
+    if (verb === "Read" || verb === "Write" || verb === "Edit") {
+      const path = args["path"] ?? args["filePath"] ?? args["file_path"] ?? args["Path"];
+      if (typeof path === "string") detail = path.split(/[\\/]/).at(-1);
+    } else if (verb === "Grep" || verb === "Glob") {
+      detail = args["pattern"] ?? args["query"];
+    } else if (verb === "Bash") {
+      detail = args["toolSummary"] ?? args["toolAction"];
+    }
+    return typeof detail === "string"
+      ? activityExcerpt(redactForStreamerMode(detail.trim().replace(/\s+/g, " "), true))
+      : "";
+  } catch {
+    return "";
+  }
+}
+
+// Parallel tools are stored in dispatch order. Wait for the whole batch and
+// use the most recent finish, even if that tool was dispatched first.
+function latestFinishedTool(
+  ids: readonly string[],
+  byId: ReadonlyMap<string, ToolCallBlock>,
+): ToolCallBlock | undefined {
+  let latest: ToolCallBlock | undefined;
+  let latestEnd = -Infinity;
+  for (const id of ids) {
+    const call = byId.get(id);
+    if (!call || (call.status !== "done" && call.status !== "error")) return undefined;
+    const end = call.startedAt + (call.durationMs ?? 0);
+    if (end >= latestEnd) {
+      latest = call;
+      latestEnd = end;
+    }
+  }
+  return latest;
+}
+
+function lastToolActivity(call: ToolCallBlock, isZh: boolean): string | null {
+  if (isStepOrFocusToolName(call.name)) return null;
+  const verb = toolVerb(call);
+  if (call.status === "error") return verb + (isZh ? " 失败" : " failed");
+  const detail = toolActivityDetail(call, verb);
+  if (verb === "Bash") return detail || (isZh ? "执行命令" : "Ran command");
+  const action = formatHumanToolVerb(verb, false, isZh);
+  return detail ? action + " " + detail : action;
+}
+
 function buildToolGroupSummaryLabel(
   calls: readonly ToolCallBlock[],
   isZh: boolean,
+  streamerMode: boolean,
 ): string {
-  const runningCall = [...calls].reverse().find((c) => c.status === "running");
+  const runningCall = calls.findLast((c) => c.status === "running");
   if (runningCall) {
     const cat = classifyToolGroupCategory(runningCall);
-    if (cat === "explore") return isZh ? "正在探索文件…" : "Exploring files…";
-    if (cat === "command") return isZh ? "正在执行命令…" : "Running command…";
-    if (cat === "edit") return isZh ? "正在编辑文件…" : "Editing file…";
-    const { verb } = formatToolCallHeading(runningCall);
-    return `${formatHumanToolVerb(verb, true, isZh)}…`;
+    const verb = toolVerb(runningCall);
+    const detail = streamerMode ? "" : toolActivityDetail(runningCall, verb);
+    if (detail && cat === "explore" && calls.length === 1) {
+      return formatHumanToolVerb(verb, true, isZh) + " " + detail;
+    }
+    const suffix = detail ? "… " + detail : "…";
+    if (cat === "explore") return (isZh ? "正在探索文件" : "Exploring files") + suffix;
+    if (cat === "command") return (isZh ? "正在执行命令" : "Running command") + suffix;
+    if (cat === "edit") return (isZh ? "正在编辑文件" : "Editing file") + suffix;
+    return formatHumanToolVerb(verb, true, isZh) + suffix;
   }
 
   const seen = new Set<"explore" | "command" | "edit" | "other">();
@@ -2605,8 +2636,7 @@ function buildToolGroupSummaryLabel(
   }
   if (seen.has("other") && parts.length === 0) {
     if (calls.length === 1) {
-      const { verb } = formatToolCallHeading(calls[0]!);
-      parts.push(formatHumanToolVerb(verb, false, isZh));
+      parts.push(formatHumanToolVerb(toolVerb(calls[0]!), false, isZh));
     } else {
       parts.push(isZh ? `已调用 ${calls.length} 个工具` : `used ${calls.length} tools`);
     }
@@ -2663,7 +2693,10 @@ const ToolGroupCollapsible = memo(function ToolGroupCollapsible({
   }, [hasRunning]);
 
   const elapsedMs = hasRunning ? Math.max(0, liveNowMs - firstStartedAt) : totalMs;
-  const label = buildToolGroupSummaryLabel(calls, isZh);
+  const label = useMemo(
+    () => buildToolGroupSummaryLabel(calls, isZh, streamerMode),
+    [calls, isZh, streamerMode],
+  );
 
   return (
     <div className="my-0.5" data-testid="tool-group-collapsible">
@@ -2860,6 +2893,10 @@ function formatHumanToolVerb(verb: string, isRunning: boolean, isZh: boolean): s
     switch (verb) {
       case "Read":
         return isRunning ? "正在读取" : "读取";
+      case "Edit":
+        return isRunning ? "正在编辑" : "编辑";
+      case "Write":
+        return isRunning ? "正在写入" : "写入";
       case "Bash":
         return isRunning ? "正在执行命令" : "执行命令";
       case "Grep":
@@ -2880,6 +2917,10 @@ function formatHumanToolVerb(verb: string, isRunning: boolean, isZh: boolean): s
   switch (verb) {
     case "Read":
       return isRunning ? "Reading" : "Read";
+    case "Edit":
+      return isRunning ? "Editing" : "Edited";
+    case "Write":
+      return isRunning ? "Writing" : "Wrote";
     case "Bash":
       return isRunning ? "Running command" : "Ran";
     case "Grep":
@@ -5120,13 +5161,9 @@ const ChatMessageRow = memo(function ChatMessageRow({
 
             const tailSeg = resolvedSegments[resolvedSegments.length - 1];
             const waitingInitialTTFT = isActiveStreaming && resolvedSegments.length === 0;
-            const waitingPostToolThinking =
-              isActiveStreaming &&
-              tailSeg?.kind === "tools" &&
-              tailSeg.toolCallIds.every((id) => {
-                const st = toolById.get(id)?.status;
-                return st === "done" || st === "error";
-              });
+            const lastFinishedTool = isActiveStreaming && tailSeg?.kind === "tools"
+              ? latestFinishedTool(tailSeg.toolCallIds, toolById)
+              : undefined;
 
             const consolidatedPlan = extractConsolidatedTurnPlan(msg.toolCalls);
             const totalTurnDurationMs =
@@ -5155,9 +5192,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   <ThinkingDisclosure
                     key={seg.id}
                     thinking={seg.thinking ?? ""}
-                    isLive={segIsLive}
-                    startedAt={seg.startedAt ?? msg.createdAt}
-                    phaseHint={keyPrefix === "work" && segIdx > 0 ? "post-tool" : "initial"}
+                    {...(segIsLive ? { liveNowMs: liveWorkNowMs, startedAt: seg.startedAt } : {})}
                     streamerMode={streamerMode}
                     {...(streamerTerms ? { streamerTerms } : {})}
                     {...(seg.durationMs !== undefined ? { thinkingDurationMs: seg.durationMs } : {})}
@@ -5209,25 +5244,15 @@ const ChatMessageRow = memo(function ChatMessageRow({
             // work up through the last action step folds into `已工作 Xs >`, while all post-action
             // thinking and answer prose stay coalesced and unbroken outside the fold.
             const workToolCalls = (msg.toolCalls ?? []).filter((tc) => !isStepOrFocusToolName(tc.name));
-            const runningToolCall = isActiveStreaming
-              ? [...workToolCalls].reverse().find((tc) => tc.status === "running") ?? null
-              : null;
+            const hasRunningWorkTool = isActiveStreaming && workToolCalls.some((tc) => tc.status === "running");
             const { workSegments, tailSegments, hasActionStep } = partitionTurnSegments(
               resolvedSegments,
               {
                 isActiveStreaming,
-                hasRunningWorkTool: runningToolCall !== null,
+                hasRunningWorkTool,
                 hasVisibleTool: (id) => toolById.has(id),
               },
             );
-            const hasTailText = tailSegments.some((s) => s.kind === "text");
-            let runningToolStatusText: string | null = null;
-            if (runningToolCall) {
-              const { verb, target } = formatToolCallHeading(runningToolCall);
-              const humanVerb = formatHumanToolVerb(verb, true, isZh);
-              const cleanTarget = target ? redactForStreamerMode(target, streamerMode) : "";
-              runningToolStatusText = cleanTarget ? `${humanVerb} ${cleanTarget}` : `${humanVerb}…`;
-            }
             const workStepCount = workSegments.reduce((acc, s) => {
               if (s.kind === "tools") return acc + (Array.isArray(s.toolCallIds) ? s.toolCallIds.length : 0);
               if (s.kind === "thinking" || s.kind === "compaction") return acc + 1;
@@ -5326,9 +5351,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     {waitingInitialTTFT ? (
                       <ThinkingDisclosure
                         thinking=""
-                        isLive={true}
+                        liveNowMs={liveWorkNowMs}
                         startedAt={msg.createdAt}
-                        phaseHint="initial"
                       />
                     ) : null}
 
@@ -5378,25 +5402,16 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   )
                 )}
 
-                {shouldGroupWork && !workSummaryExpanded && isActiveStreaming && !hasTailText && runningToolStatusText ? (
-                  <div
-                    data-testid="collapsed-live-step-status"
-                    className="flex min-h-6 items-center gap-1.5 text-xs text-zenshi-muted"
-                  >
-                    <span className="zenshi-shimmer-text truncate">
-                      <span className="shimmer-text-mask">
-                        <span className="shimmer-text-track">{runningToolStatusText}</span>
-                      </span>
-                    </span>
-                  </div>
-                ) : null}
-
-                {waitingPostToolThinking && !runningToolStatusText ? (
+                {lastFinishedTool && !hasRunningWorkTool ? (
                   <ThinkingDisclosure
+                    key={lastFinishedTool.id}
                     thinking=""
-                    isLive={true}
-                    startedAt={Date.now()}
-                    phaseHint="post-tool"
+                    liveNowMs={liveWorkNowMs}
+                    {...(lastFinishedTool.durationMs !== undefined
+                      ? { startedAt: lastFinishedTool.startedAt + lastFinishedTool.durationMs }
+                      : {})}
+                    lastTool={lastFinishedTool}
+                    streamerMode={streamerMode}
                   />
                 ) : null}
               </>

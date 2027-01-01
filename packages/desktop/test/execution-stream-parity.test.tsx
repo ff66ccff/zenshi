@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { BASH_TOOL_SCHEMA, measureBasePromptBudget } from "@zenshi/core";
@@ -6,7 +6,12 @@ import { I18nProvider } from "../src/renderer/lib/i18n.js";
 import { ChatCanvas } from "../src/renderer/components/chat/ChatCanvas.js";
 import type { ChatMessage, SessionDetail } from "../src/shared/contracts.js";
 
-function renderCanvas(messages: readonly ChatMessage[], status: "working" | "done" = "done"): string {
+function renderCanvas(
+  messages: readonly ChatMessage[],
+  status: "working" | "done" = "done",
+  mode: "zh-CN" | "en-US" = "zh-CN",
+  streamerMode = false,
+): string {
   const session: SessionDetail = {
     summary: {
       id: "s-parity",
@@ -34,9 +39,10 @@ function renderCanvas(messages: readonly ChatMessage[], status: "working" | "don
   return renderToStaticMarkup(
     createElement(
       I18nProvider,
-      { mode: "zh-CN" },
+      { mode },
       createElement(ChatCanvas, {
         session,
+        streamerMode,
         conversationWidth: "760px",
         resolvedTheme: "light",
         savedScrollTop: 0,
@@ -50,6 +56,106 @@ function renderCanvas(messages: readonly ChatMessage[], status: "working" | "don
     ),
   );
 }
+
+describe("Live thinking and tool activity (#99)", () => {
+  const now = 1_800_000_000_000;
+  const assistant = {
+    id: "reply", role: "assistant", parentId: null, content: "", createdAt: now - 161_000,
+  } as const;
+  const read = {
+    id: "read", name: "read", argsJson: JSON.stringify({ path: "src/index.ts" }),
+    argsSummary: "", status: "done", startedAt: now - 8000, durationMs: 5000,
+  } as const;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("times initial waiting and the current thinking segment without capping long waits", () => {
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    expect(renderCanvas([assistant], "working", "en-US")).toContain("Thinking (161s)");
+    const message: ChatMessage = {
+      ...assistant,
+      segments: [{
+        id: "thought", kind: "thinking", startedAt: now - 7200,
+        thinking: "**Earlier action**\n- **Checking the imports**",
+      }],
+    };
+    const live = renderCanvas([message], "working");
+    expect(live).toContain("正在思考（7 秒）");
+    expect(live).toContain("· Checking the imports");
+    expect(live).not.toContain("· Earlier action");
+    expect(renderCanvas([message], "working", "zh-CN", true)).not.toContain("· Checking the imports");
+  });
+
+  it("uses the last finish in a parallel batch, even without model thinking deltas", () => {
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const message = {
+      ...assistant,
+      toolCalls: [
+        read,
+        { ...read, id: "other", argsJson: JSON.stringify({ path: "older.ts" }),
+          startedAt: now - 6000, durationMs: 1000 },
+      ],
+    };
+    const live = renderCanvas([message], "working");
+    expect(live).toContain("正在思考（3 秒）");
+    expect(live).toContain("· 读取 index.ts");
+    expect(live).not.toContain("older.ts");
+    expect(renderCanvas([message], "working", "zh-CN", true)).not.toContain("index.ts");
+    expect(renderCanvas([message], "done")).not.toContain("正在思考");
+    expect(renderCanvas([{ ...message, content: "Done" }], "working")).not.toContain("正在思考");
+  });
+
+  it("shows the active file inside the existing group and suppresses it in streamer mode", () => {
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const message: ChatMessage = {
+      ...assistant,
+      toolCalls: [read, {
+        ...read, id: "edit", name: "edit", status: "running",
+        argsJson: JSON.stringify({ path: "src\\widget.ts", newText: "private draft" }),
+      }],
+    };
+    const live = renderCanvas([message], "working");
+    expect(live).toContain("正在编辑文件… widget.ts");
+    expect(live).not.toContain("private draft");
+    expect(live).not.toContain("正在思考");
+    expect(renderCanvas([message], "working", "zh-CN", true)).not.toContain("widget.ts");
+  });
+
+  it("bounds search details and keeps incomplete arguments out of the collapsed row", () => {
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const search = {
+      ...read, name: "grep", status: "running", argsSummary: "unstructured fallback",
+    } as const;
+    const pattern = "x".repeat(74) + "🔎" + "unshown";
+    const live = renderCanvas([{
+      ...assistant, toolCalls: [{ ...search, argsJson: JSON.stringify({ pattern }) }],
+    }], "working", "en-US");
+    expect(live).toContain("Searching " + "x".repeat(74) + "…");
+    expect(live).not.toContain("unshown");
+    const partial = renderCanvas([{
+      ...assistant, toolCalls: [{ ...search, argsJson: "{" }],
+    }], "working");
+    expect(partial).not.toContain("unstructured fallback");
+    expect(partial).not.toContain("正在思考");
+  });
+
+  it("never copies a failed command or its output into the thinking label", () => {
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const message: ChatMessage = {
+      ...assistant,
+      toolCalls: [read, {
+        ...read, id: "check", name: "bash", status: "error", durationMs: 6000,
+        argsJson: JSON.stringify({ command: "pytest --filter internal" }), output: "diagnostics",
+      }],
+    };
+    const live = renderCanvas([message], "working", "en-US");
+    expect(live).toContain("· Bash failed");
+    expect(live).not.toContain("--filter");
+    expect(live).not.toContain("diagnostics");
+  });
+});
 
 describe("Execution stream, command summary, tool-group, timer & Steps behavior", () => {
   it("exposes toolSummary on bash schema while keeping core prompt budget under 1000 tokens", () => {
