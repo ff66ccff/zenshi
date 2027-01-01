@@ -17,6 +17,8 @@ Every request can enter or exit Zenshi in any of 4 supported wire protocols (`SU
 
 Translators preserve streaming text deltas, reasoning/thinking deltas, tool call arguments, cache-control hints, and token usage accounting symmetrically across dialects using a zero-dependency SSE parser and encoder (`parseSseStream`, `SseDecoder`, `formatSseEvent`).
 
+For Responses SSE, some providers send part of the answer only when a text block, message, or response finishes. The decoder tracks each message and content index separately. If it has streamed `hel` and the snapshot says `hello`, it emits only `lo`. A later message can still contribute its full text. Recovery follows event order. A snapshot cannot replace or reorder text already sent downstream.
+
 ---
 
 ## Configuring Endpoints, Pools & 6 Routing Strategies

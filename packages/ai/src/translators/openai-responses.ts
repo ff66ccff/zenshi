@@ -545,6 +545,73 @@ function finalizeFnCall(fn: ActiveFnCall, overrideArgs?: string): StreamEvent {
   };
 }
 
+interface MessageText {
+  id?: string;
+  index?: number;
+  readonly parts: Map<number, string>;
+}
+
+/** Track emitted text separately for each message and content_index in one SSE stream. */
+class ResponseText {
+  private readonly byId = new Map<string, MessageText>();
+  private readonly byIndex = new Map<number, MessageText>();
+  private current?: MessageText;
+  hasText = false;
+
+  message(id: string | undefined, index: number | undefined): MessageText {
+    const current = this.current;
+    if (current && (!id || id === current.id) && (index === undefined || index === current.index)) {
+      return current;
+    }
+
+    // Terminal output can be reordered. Never merge distinct IDs at the same position.
+    let message = id ? this.byId.get(id) : undefined;
+    const indexed = index === undefined ? undefined : this.byIndex.get(index);
+    if (!message && indexed && (!id || !indexed.id)) message = indexed;
+
+    // Some compatible streams omit identifiers until the first snapshot.
+    if (
+      !message && current && (!id || !current.id) &&
+      (index === undefined || current.index === undefined)
+    ) {
+      message = current;
+    }
+    message ??= { parts: new Map() };
+    if (id) {
+      message.id = id;
+      this.byId.set(id, message);
+    }
+    if (index !== undefined) {
+      message.index = index;
+      this.byIndex.set(index, message);
+    }
+    this.current = message;
+    return message;
+  }
+
+  append(message: MessageText, index: number, delta: string): void {
+    message.parts.set(index, (message.parts.get(index) ?? "") + delta);
+    this.hasText = true;
+  }
+
+  *completePart(message: MessageText, index: number, value: string): Generator<StreamEvent> {
+    const prefix = message.parts.get(index) ?? "";
+    // Already emitted bytes can't be replaced if a provider revises its answer.
+    if (value.length <= prefix.length || !value.startsWith(prefix)) return;
+    message.parts.set(index, value);
+    this.hasText = true;
+    yield { type: "text_delta", text: value.slice(prefix.length) };
+  }
+
+  *snapshot(item: Record<string, unknown>, index: number | undefined): Generator<StreamEvent> {
+    const message = this.message(asString(item.id), index);
+    for (const [i, block] of (asArray(item.content) ?? []).entries()) {
+      const text = isRecord(block) ? asString(block.text) : undefined;
+      if (text) yield* this.completePart(message, i, text);
+    }
+  }
+}
+
 function parseReasoningEffort(raw: unknown): ReasoningEffort | undefined {
   if (
     raw === "none" ||
@@ -751,7 +818,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     let model = ctx?.model;
     let finalUsage: TokenUsage | undefined;
     let sawToolCalls = false;
-    let sawTextDelta = false;
+    const responseText = new ResponseText();
     let sawThinkingDelta = false;
     let sawCurrentReasoningPartDelta = false;
     let emittedDone = false;
@@ -808,11 +875,26 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           break;
         }
 
-        case "response.output_text.delta": {
-          const delta = asString(payload.delta);
-          if (delta && delta.length > 0) {
-            sawTextDelta = true;
-            yield { type: "text_delta", text: delta };
+        case "response.output_text.delta":
+        case "response.output_text.done":
+        case "response.content_part.done": {
+          const isDelta = eventType === "response.output_text.delta";
+          let value = isDelta ? payload.delta : payload.text;
+          if (eventType === "response.content_part.done") {
+            if (!isRecord(payload.part) || payload.part.type !== "output_text") break;
+            value = payload.part.text;
+          }
+          if (typeof value !== "string" || !value) break;
+          const message = responseText.message(
+            asString(payload.item_id),
+            asNumber(payload.output_index),
+          );
+          const index = asNumber(payload.content_index) ?? 0;
+          if (isDelta) {
+            responseText.append(message, index, value);
+            yield { type: "text_delta", text: value };
+          } else {
+            yield* responseText.completePart(message, index, value);
           }
           break;
         }
@@ -851,6 +933,9 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
 
         case "response.output_item.added": {
           const item = isRecord(payload.item) ? payload.item : undefined;
+          if (item?.type === "message") {
+            responseText.message(asString(item.id), asNumber(payload.output_index));
+          }
           if (item && item.type === "function_call") {
             const index = asNumber(payload.output_index) ?? byOutputIndex.size;
             const callId = asString(item.call_id) ?? asString(item.id) ?? `call_${index}`;
@@ -950,15 +1035,8 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
                 yield { type: "thinking_delta", thinking: txt };
               }
             }
-          } else if (item && item.type === "message" && !sawTextDelta) {
-            const content = asArray(item.content) ?? [];
-            for (const block of content) {
-              const txt = isRecord(block) ? asString(block.text) : undefined;
-              if (txt && txt.length > 0) {
-                sawTextDelta = true;
-                yield { type: "text_delta", text: txt };
-              }
-            }
+          } else if (item && item.type === "message") {
+            yield* responseText.snapshot(item, asNumber(payload.output_index));
           }
           break;
         }
@@ -979,15 +1057,8 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
                   yield { type: "thinking_delta", thinking: txt };
                 }
               }
-            } else if (outItem.type === "message" && !sawTextDelta) {
-              const content = asArray(outItem.content) ?? [];
-              for (const block of content) {
-                const txt = isRecord(block) ? asString(block.text) : undefined;
-                if (txt && txt.length > 0) {
-                  sawTextDelta = true;
-                  yield { type: "text_delta", text: txt };
-                }
-              }
+            } else if (outItem.type === "message") {
+              yield* responseText.snapshot(outItem, idx);
             } else if (outItem.type === "function_call") {
               const itemId = asString(outItem.id);
               const existing =
@@ -1100,7 +1171,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           ...(rCtx.pollIntervalMs !== undefined ? { pollIntervalMs: rCtx.pollIntervalMs } : {}),
           ...(rCtx.maxPollMs !== undefined ? { maxPollMs: rCtx.maxPollMs } : {}),
         })) {
-          if (polledEvent.type === "text_delta" && sawTextDelta) continue;
+          if (polledEvent.type === "text_delta" && responseText.hasText) continue;
           if (polledEvent.type === "thinking_delta" && sawThinkingDelta) continue;
           if (
             (polledEvent.type === "tool_call_start" ||
