@@ -310,13 +310,13 @@ interface SnapshotContext extends DecodeStreamContext {
 
 async function* pollResponses(
   options: PollBackgroundResponseOptions,
-  streamedOutput?: StreamedOutput,
+  snapshot?: Pick<SnapshotContext, "streamedOutput">,
 ): AsyncIterable<StreamEvent> {
   const pollIntervalMs = Math.max(0, options.pollIntervalMs ?? 1_500);
   const maxPollMs = Math.max(1, options.maxPollMs ?? 30 * 60 * 1_000);
   const startedAt = Date.now();
-  const decodeCtx: SnapshotContext = {
-    ...(streamedOutput ? { streamedOutput } : {}),
+  const decodeCtx: DecodeStreamContext = {
+    ...snapshot,
     ...(options.model !== undefined ? { model: options.model } : {}),
     ...(options.pricing !== undefined ? { pricing: options.pricing } : {}),
   };
@@ -1143,7 +1143,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           ...(rCtx.signal !== undefined ? { signal: rCtx.signal } : {}),
           ...(rCtx.pollIntervalMs !== undefined ? { pollIntervalMs: rCtx.pollIntervalMs } : {}),
           ...(rCtx.maxPollMs !== undefined ? { maxPollMs: rCtx.maxPollMs } : {}),
-        }, prefix);
+        }, { streamedOutput: prefix });
         for await (const event of snapshot) {
           if (event.type === "done") {
             for (const fn of byItemId.values()) {
