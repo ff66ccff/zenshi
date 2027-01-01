@@ -110,7 +110,7 @@ export class TaskScheduler {
 
   private readonly tasks = new Map<string, ScheduledTaskRecord>();
   private readonly timers = new Map<string, NodeJS.Timeout>();
-  private readonly inFlightControllers = new Map<string, AbortController>();
+  private readonly inFlightControllers = new Map<string, Set<AbortController>>();
   private readonly inFlightRuns = new Set<Promise<unknown>>();
   private readonly listeners = new Set<SchedulerEventListener>();
 
@@ -197,10 +197,9 @@ export class TaskScheduler {
     }
     this.timers.clear();
 
-    for (const controller of this.inFlightControllers.values()) {
-      controller.abort();
+    for (const id of [...this.inFlightControllers.keys()]) {
+      this.abortRuns(id);
     }
-    this.inFlightControllers.clear();
   }
 
   public dispose(): void {
@@ -357,12 +356,6 @@ export class TaskScheduler {
     const task = this.requireTask(id);
     this.clearTaskTimer(id);
 
-    const activeController = this.inFlightControllers.get(id);
-    if (activeController) {
-      activeController.abort();
-      this.inFlightControllers.delete(id);
-    }
-
     const { nextRunAt: _omitted, ...rest } = task;
     const updated: ScheduledTaskRecord = {
       ...rest,
@@ -370,23 +363,23 @@ export class TaskScheduler {
       updatedAt: this.now().toISOString(),
     };
     this.tasks.set(id, updated);
-    await this.store.upsert(updated);
-    this.emit({ type: "task:cancelled", task: updated });
+    // Publish and queue the change before synchronous abort listeners can re-enter.
+    const saved = this.store.upsert(updated);
+    this.abortRuns(id);
+    await saved;
+    if (this.currentTask(updated)) {
+      this.emit({ type: "task:cancelled", task: updated });
+    }
     return updated;
   }
 
   public async removeTask(id: string): Promise<boolean> {
     this.clearTaskTimer(id);
-    const activeController = this.inFlightControllers.get(id);
-    if (activeController) {
-      activeController.abort();
-      this.inFlightControllers.delete(id);
-    }
-    const existed = this.tasks.delete(id);
-    if (existed) {
-      await this.store.remove(id);
-    }
-    return existed;
+    if (!this.tasks.delete(id)) return false;
+    const removed = this.store.remove(id);
+    this.abortRuns(id);
+    await removed;
+    return true;
   }
 
   /**
@@ -407,6 +400,20 @@ export class TaskScheduler {
       throw new Error(`Unknown scheduled task "${id}".`);
     }
     return task;
+  }
+
+  private abortRuns(id: string): void {
+    const controllers = this.inFlightControllers.get(id);
+    if (!controllers) return;
+    this.inFlightControllers.delete(id);
+    for (const controller of controllers) controller.abort();
+  }
+
+  private currentTask(snapshot: ScheduledTaskRecord): ScheduledTaskRecord | undefined {
+    const current = this.tasks.get(snapshot.id);
+    // Updates share the immutable schedule. A new task with the same id gets
+    // its own schedule object, even when created in the same millisecond.
+    return current?.schedule === snapshot.schedule ? current : undefined;
   }
 
   private clearTaskTimer(id: string): void {
@@ -438,11 +445,12 @@ export class TaskScheduler {
     });
   }
 
-  private async armTask(task: ScheduledTaskRecord): Promise<void> {
-    this.clearTaskTimer(task.id);
-    if (!this.running || task.status !== "enabled") {
+  private async armTask(snapshot: ScheduledTaskRecord): Promise<void> {
+    const task = this.currentTask(snapshot);
+    if (!this.running || task?.status !== "enabled") {
       return;
     }
+    this.clearTaskTimer(task.id);
 
     const baseNow = this.now();
     const baseTarget = this.computeTargetTime(task, baseNow);
@@ -460,17 +468,20 @@ export class TaskScheduler {
       nextRunAt: targetIso,
       updatedAt: baseNow.toISOString(),
     };
-    await this.store.upsert(updated);
     this.tasks.set(task.id, updated);
+    await this.store.upsert(updated);
 
+    const current = this.currentTask(updated);
+    if (!this.running || current?.status !== "enabled" || current.nextRunAt !== targetIso) {
+      return;
+    }
+    this.scheduleTimerForTarget(task.id, targetMs);
     this.emit({
       type: "task:scheduled",
       taskId: task.id,
       targetAt: targetIso,
       appliedJitterMs,
     });
-
-    this.scheduleTimerForTarget(task.id, targetMs);
   }
 
   private scheduleTimerForTarget(taskId: string, targetMs: number): void {
@@ -494,7 +505,7 @@ export class TaskScheduler {
 
     const timer = setTimeout(() => {
       this.timers.delete(taskId);
-      if (!this.running) return;
+      if (!this.running || this.tasks.get(taskId)?.status !== "enabled") return;
       const runPromise = this.executeTask(taskId, "schedule").finally(() => {
         this.inFlightRuns.delete(runPromise);
       });
@@ -514,9 +525,11 @@ export class TaskScheduler {
       status: "completed",
       updatedAt: this.now().toISOString(),
     };
-    await this.store.upsert(completed);
     this.tasks.set(taskId, completed);
-    this.emit({ type: "task:completed", task: completed });
+    await this.store.upsert(completed);
+    if (this.tasks.get(taskId) === completed) {
+      this.emit({ type: "task:completed", task: completed });
+    }
     return completed;
   }
 
@@ -527,7 +540,9 @@ export class TaskScheduler {
     const task = this.requireTask(taskId);
     const runId = `run-${crypto.randomBytes(6).toString("hex")}`;
     const controller = new AbortController();
-    this.inFlightControllers.set(taskId, controller);
+    const controllers = this.inFlightControllers.get(taskId) ?? new Set<AbortController>();
+    controllers.add(controller);
+    this.inFlightControllers.set(taskId, controllers);
 
     const startWall = this.now();
     const startPerf = performance.now();
@@ -539,6 +554,7 @@ export class TaskScheduler {
     let errorMessage: string | undefined;
 
     try {
+      controller.signal.throwIfAborted();
       const result = await this.executor({
         task,
         runId,
@@ -566,7 +582,8 @@ export class TaskScheduler {
         errorMessage = err instanceof Error ? err.message : String(err);
       }
     } finally {
-      if (this.inFlightControllers.get(taskId) === controller) {
+      controllers.delete(controller);
+      if (controllers.size === 0 && this.inFlightControllers.get(taskId) === controllers) {
         this.inFlightControllers.delete(taskId);
       }
     }
@@ -586,7 +603,7 @@ export class TaskScheduler {
       triggeredBy,
     };
 
-    const latest = this.tasks.get(taskId);
+    const latest = this.currentTask(task);
     if (!latest) {
       return runRecord;
     }
@@ -621,11 +638,18 @@ export class TaskScheduler {
       history: nextHistory,
     };
 
-    await this.store.upsert(updatedTask);
+    // Store writes are queued in call order. Publish before yielding so a
+    // concurrent completion or cancellation also includes this run.
     this.tasks.set(taskId, updatedTask);
+    await this.store.upsert(updatedTask);
+    if (!this.currentTask(updatedTask)) return runRecord;
     this.emit({ type: "task:run-complete", task: updatedTask, run: runRecord });
 
-    if (baseNextStatus === "completed" && latest.status !== "completed") {
+    if (
+      baseNextStatus === "completed" &&
+      latest.status !== "completed" &&
+      this.currentTask(updatedTask)?.status === "completed"
+    ) {
       this.clearTaskTimer(taskId);
       this.emit({ type: "task:completed", task: updatedTask });
     } else if (this.running && baseNextStatus === "enabled" && triggeredBy === "schedule") {
