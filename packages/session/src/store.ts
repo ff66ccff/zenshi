@@ -69,7 +69,7 @@ export interface CreateSessionStoreOptions {
   readonly parentSessionId?: string;
   /** Optional custom header metadata. */
   readonly metadata?: Record<string, unknown>;
-  /** Whether to `fsync`/`datasync` every appended line to disk (default: `true`). */
+  /** Sync appended records in batches on idle, flush or close (default: `true`). */
   readonly fsync?: boolean;
   /** Allow overwriting an existing file at `filePath` (default: `false`). */
   readonly overwrite?: boolean;
@@ -91,7 +91,7 @@ export interface InMemorySessionStoreOptions {
  * Options for opening an existing `.jsonl` session file with crash-safe recovery.
  */
 export interface OpenSessionStoreOptions {
-  /** Whether to `fsync`/`datasync` subsequent appends (default: `true`). */
+  /** Sync appended records in batches on idle, flush or close (default: `true`). */
   readonly fsync?: boolean;
   /** Open without modifying disk (disables trailing repair & subsequent appends; default: `false`). */
   readonly readOnly?: boolean;
@@ -157,6 +157,7 @@ export class SessionStore {
   #writeChain: Promise<void> = Promise.resolve();
   #activeHandle: FileHandle | null = null;
   #pendingDatasync = false;
+  #idleReleaseFailure: { readonly error: unknown } | undefined;
   #idleReleaseTimer: ReturnType<typeof setTimeout> | null = null;
 
   private constructor(params: {
@@ -504,6 +505,7 @@ export class SessionStore {
   /**
    * Atomically appends an entry to the JSONL file (UTF-8 LF, optional `fsync`) and
    * commits it to the in-memory `SessionTree`. Concurrent appends are serialized.
+   * Call `flush()` or `close()` to await batched durability and check for idle release errors.
    */
   append(input: NewMessageEntry): Promise<MessageEntry>;
   append(input: NewCompactionEntry): Promise<CompactionEntry>;
@@ -523,8 +525,8 @@ export class SessionStore {
       const prepared = this.#tree.prepareEntry(input);
 
       if (this.#filePath !== null) {
-        this.#clearIdleReleaseTimer();
         const lineBuffer = encodeJsonLine(prepared, this.#needsLeadingNewline);
+        this.#clearIdleReleaseTimer();
         let handle = this.#activeHandle;
         if (!handle) {
           handle = await open(this.#filePath, "a");
@@ -568,27 +570,48 @@ export class SessionStore {
     this.#clearIdleReleaseTimer();
     const timer = setTimeout(() => {
       this.#idleReleaseTimer = null;
-      this.#enqueueHandleRelease();
+      // No caller awaits the timer. Keep the first failure until an explicit flush or close.
+      this.#writeChain = this.#writeChain
+        .then(() => this.#releaseHandle())
+        .catch((error: unknown) => {
+          this.#idleReleaseFailure ??= { error };
+        });
     }, IDLE_HANDLE_RELEASE_MS);
     timer.unref();
     this.#idleReleaseTimer = timer;
   }
 
+  async #releaseHandle(): Promise<void> {
+    this.#clearIdleReleaseTimer();
+    const handle = this.#activeHandle;
+    this.#activeHandle = null;
+    const shouldSync = this.#pendingDatasync;
+    this.#pendingDatasync = false;
+    if (!handle) return;
+    try {
+      if (shouldSync) {
+        await handle.datasync();
+      }
+    } finally {
+      await handle.close();
+    }
+  }
+
   #enqueueHandleRelease(): Promise<void> {
     const next = this.#writeChain.then(async () => {
-      this.#clearIdleReleaseTimer();
-      const handle = this.#activeHandle;
-      this.#activeHandle = null;
-      const shouldSync = this.#pendingDatasync;
-      this.#pendingDatasync = false;
-      if (!handle) return;
+      // Consume the failure in queue order, after any earlier idle release has settled.
+      const idleFailure = this.#idleReleaseFailure;
+      this.#idleReleaseFailure = undefined;
       try {
-        if (shouldSync) {
-          await handle.datasync();
-        }
-      } finally {
-        await handle.close();
+        await this.#releaseHandle();
+      } catch (error) {
+        if (!idleFailure) throw error;
+        throw new AggregateError(
+          [idleFailure.error, error],
+          "Both idle and explicit session handle releases failed.",
+        );
       }
+      if (idleFailure) throw idleFailure.error;
     });
     this.#writeChain = next.then(
       () => undefined,
@@ -643,14 +666,15 @@ export class SessionStore {
   }
 
   /**
-   * Waits for all queued writes to flush cleanly to disk and releases the pooled handle.
+   * Waits for queued writes and releases the pooled handle. The first failed idle
+   * release since the last flush or close is reported here after cleanup.
    */
   async flush(): Promise<void> {
     await this.#enqueueHandleRelease();
   }
 
   /**
-   * Flushes pending appends, syncs durability if enabled, and closes any pooled OS handle.
+   * Flushes pending appends and closes the pooled handle, reporting failures like `flush()`.
    */
   async close(): Promise<void> {
     await this.#enqueueHandleRelease();
