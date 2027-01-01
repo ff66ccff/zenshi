@@ -1723,7 +1723,38 @@ export async function* runAgentLoop(
       const batchSlice = pendingToolCalls.slice(cursor, batchEnd);
       cursor = batchEnd;
 
-      // Phase 1: Sequential pre-validation & ToolGuard.beforeToolCall in strict source order
+      const toolStepController = new AbortController();
+      const onHardAbortTools = (): void => {
+        if (!toolStepController.signal.aborted) {
+          toolStepController.abort(config.signal?.reason);
+        }
+      };
+      if (config.signal) {
+        if (config.signal.aborted) {
+          onHardAbortTools();
+        } else {
+          config.signal.addEventListener("abort", onHardAbortTools, { once: true });
+        }
+      }
+      config.onStepInterruptController?.(toolStepController);
+
+      const interruptedToolResult = (): ToolResult =>
+        config.signal?.aborted
+          ? { content: "Tool execution cancelled by abort signal.", isError: true }
+          : {
+              content: "Tool execution interrupted to handle user steering instruction.",
+              isError: true,
+            };
+      let stepControllerReleased = false;
+      const releaseStepController = (): void => {
+        if (stepControllerReleased) return;
+        stepControllerReleased = true;
+        if (config.signal) {
+          config.signal.removeEventListener("abort", onHardAbortTools);
+        }
+        config.onStepInterruptController?.(null);
+      };
+
       interface PreparedToolSlot {
         readonly tc: (typeof pendingToolCalls)[number];
         readonly tool: CoreTool | undefined;
@@ -1740,118 +1771,127 @@ export async function* runAgentLoop(
       }
 
       const preparedBatch: PreparedToolSlot[] = [];
-      for (const tc of batchSlice) {
-        const tool = toolRegistry.get(tc.name);
-        let effectiveArgs: Record<string, unknown> = { ...tc.arguments };
-
-        yield {
-          type: "tool_execution_start",
-          id: tc.id,
-          name: tc.name,
-          args: effectiveArgs,
-        };
-
-        const hookCtx = {
-          toolCallId: tc.id,
-          toolName: tc.name,
-          args: effectiveArgs,
-          cwd,
-          turnIndex,
-          ...(config.signal !== undefined ? { signal: config.signal } : {}),
-        };
-
-        if (!tool) {
-          preparedBatch.push({
-            tc,
-            tool: undefined,
-            effectiveArgs,
-            hookCtx,
-            immediateError: {
-              content: `Unknown tool "${tc.name}". Available tools: ${Array.from(toolRegistry.keys()).join(", ")}.`,
-              isError: true,
-            },
-          });
-          continue;
-        }
-
-        if (tc.parseError) {
-          preparedBatch.push({
-            tc,
-            tool,
-            effectiveArgs,
-            hookCtx,
-            immediateError: {
-              content: `Invalid JSON arguments for tool "${tc.name}": ${tc.parseError}`,
-              isError: true,
-            },
-          });
-          continue;
-        }
-
-        let deniedReason: string | undefined;
-        if (toolGuard.beforeToolCall) {
-          try {
-            const decision = await toolGuard.beforeToolCall(hookCtx);
-            if (decision?.action === "deny") {
-              deniedReason = decision.reason ?? `Tool "${tc.name}" denied by policy.`;
-            } else if (decision?.action === "modify" && decision.modifiedArgs) {
-              effectiveArgs = { ...decision.modifiedArgs };
-            }
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            deniedReason = `ToolGuard error (fail-closed): ${msg}`;
-          }
-        }
-
-        if (deniedReason !== undefined) {
-          preparedBatch.push({
-            tc,
-            tool,
-            effectiveArgs,
-            hookCtx,
-            immediateError: { content: deniedReason, isError: true },
-          });
-        } else {
-          preparedBatch.push({
-            tc,
-            tool,
-            effectiveArgs,
-            hookCtx: { ...hookCtx, args: effectiveArgs },
-          });
-        }
-      }
-
-      // Phase 2: Bounded concurrent execution across the prepared batch (caps parallel bursts)
-      const toolStepController = new AbortController();
-      const onHardAbortTools = (): void => {
-        if (!toolStepController.signal.aborted) {
-          toolStepController.abort(config.signal?.reason);
-        }
-      };
-      if (config.signal) {
-        if (config.signal.aborted) {
-          onHardAbortTools();
-        } else {
-          config.signal.addEventListener("abort", onHardAbortTools, { once: true });
-        }
-      }
-      config.onStepInterruptController?.(toolStepController);
-
-      const maxParallelConcurrency = Math.max(
-        1,
-        Math.min(
-          64,
-          Math.floor(config.maxParallelToolConcurrency ?? DEFAULT_MAX_PARALLEL_TOOL_CONCURRENCY),
-        ),
-      );
-      const outcomes = new Array<{
+      let outcomes: {
         readonly slot: PreparedToolSlot;
         readonly result: ToolResult;
         readonly durationMs: number;
-      }>(preparedBatch.length);
-      let nextSlotIdx = 0;
-      const workerCount = Math.min(maxParallelConcurrency, preparedBatch.length);
+      }[] = [];
       try {
+        for (const tc of batchSlice) {
+          const tool = toolRegistry.get(tc.name);
+          let effectiveArgs: Record<string, unknown> = { ...tc.arguments };
+
+          yield {
+            type: "tool_execution_start",
+            id: tc.id,
+            name: tc.name,
+            args: effectiveArgs,
+          };
+
+          const hookCtx = {
+            toolCallId: tc.id,
+            toolName: tc.name,
+            args: effectiveArgs,
+            cwd,
+            turnIndex,
+            signal: toolStepController.signal,
+          };
+
+          if (toolStepController.signal.aborted) {
+            preparedBatch.push({
+              tc,
+              tool,
+              effectiveArgs,
+              hookCtx,
+              immediateError: interruptedToolResult(),
+            });
+            continue;
+          }
+
+          if (!tool) {
+            preparedBatch.push({
+              tc,
+              tool: undefined,
+              effectiveArgs,
+              hookCtx,
+              immediateError: {
+                content: `Unknown tool "${tc.name}". Available tools: ${Array.from(toolRegistry.keys()).join(", ")}.`,
+                isError: true,
+              },
+            });
+            continue;
+          }
+
+          if (tc.parseError) {
+            preparedBatch.push({
+              tc,
+              tool,
+              effectiveArgs,
+              hookCtx,
+              immediateError: {
+                content: `Invalid JSON arguments for tool "${tc.name}": ${tc.parseError}`,
+                isError: true,
+              },
+            });
+            continue;
+          }
+
+          let deniedReason: string | undefined;
+          if (toolGuard.beforeToolCall) {
+            try {
+              const decision = await toolGuard.beforeToolCall(hookCtx);
+              if (decision?.action === "deny") {
+                deniedReason = decision.reason ?? `Tool "${tc.name}" denied by policy.`;
+              } else if (decision?.action === "modify" && decision.modifiedArgs) {
+                effectiveArgs = { ...decision.modifiedArgs };
+              }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              deniedReason = `ToolGuard error (fail-closed): ${msg}`;
+            }
+          }
+
+          if (toolStepController.signal.aborted) {
+            preparedBatch.push({
+              tc,
+              tool,
+              effectiveArgs,
+              hookCtx,
+              immediateError: interruptedToolResult(),
+            });
+          } else if (deniedReason !== undefined) {
+            preparedBatch.push({
+              tc,
+              tool,
+              effectiveArgs,
+              hookCtx,
+              immediateError: { content: deniedReason, isError: true },
+            });
+          } else {
+            preparedBatch.push({
+              tc,
+              tool,
+              effectiveArgs,
+              hookCtx: { ...hookCtx, args: effectiveArgs },
+            });
+          }
+        }
+
+        // Phase 2: Bounded concurrent execution across the prepared batch (caps parallel bursts)
+        const maxParallelConcurrency = Math.max(
+          1,
+          Math.min(
+            64,
+            Math.floor(config.maxParallelToolConcurrency ?? DEFAULT_MAX_PARALLEL_TOOL_CONCURRENCY),
+          ),
+        );
+        outcomes = new Array<{
+          readonly slot: PreparedToolSlot;
+          readonly result: ToolResult;
+          readonly durationMs: number;
+        }>(preparedBatch.length);
+        let nextSlotIdx = 0;
+        const workerCount = Math.min(maxParallelConcurrency, preparedBatch.length);
         await Promise.all(
           Array.from({ length: workerCount }, async () => {
             while (true) {
@@ -1859,10 +1899,10 @@ export async function* runAgentLoop(
               if (idx >= preparedBatch.length) return;
               const slot = preparedBatch[idx]!;
               const startedAt = Date.now();
-              if (slot.immediateError || !slot.tool) {
+              if (slot.immediateError || !slot.tool || toolStepController.signal.aborted) {
                 outcomes[idx] = {
                   slot,
-                  result: slot.immediateError ?? { content: "Tool unavailable.", isError: true },
+                  result: slot.immediateError ?? interruptedToolResult(),
                   durationMs: 0,
                 };
                 continue;
@@ -1899,19 +1939,11 @@ export async function* runAgentLoop(
                 );
                 void execPromise.catch(() => undefined);
                 const abortRace = new Promise<ToolResult>((resolve) => {
-                  const makeAbortedResult = (): ToolResult =>
-                    config.signal?.aborted
-                      ? { content: "Tool execution cancelled by abort signal.", isError: true }
-                      : {
-                          content:
-                            "Tool execution interrupted to handle user steering instruction.",
-                          isError: true,
-                        };
                   if (toolStepController.signal.aborted) {
-                    resolve(makeAbortedResult());
+                    resolve(interruptedToolResult());
                     return;
                   }
-                  onToolStepAbort = () => resolve(makeAbortedResult());
+                  onToolStepAbort = () => resolve(interruptedToolResult());
                   toolStepController.signal.addEventListener("abort", onToolStepAbort, {
                     once: true,
                   });
@@ -1919,10 +1951,7 @@ export async function* runAgentLoop(
                 result = await Promise.race([execPromise, abortRace]);
               } catch (err) {
                 if (toolStepController.signal.aborted && !config.signal?.aborted && config.hasSteering?.()) {
-                  result = {
-                    content: "Tool execution interrupted to handle user steering instruction.",
-                    isError: true,
-                  };
+                  result = interruptedToolResult();
                 } else {
                   const msg = err instanceof Error ? err.message : String(err);
                   result = { content: `Tool "${slot.tc.name}" threw error: ${msg}`, isError: true };
@@ -1952,10 +1981,7 @@ export async function* runAgentLoop(
           }),
         );
       } finally {
-        if (config.signal) {
-          config.signal.removeEventListener("abort", onHardAbortTools);
-        }
-        config.onStepInterruptController?.(null);
+        releaseStepController();
       }
 
       // Phase 3: Commit tool_result entries & emit events in deterministic source order

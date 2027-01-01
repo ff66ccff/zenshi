@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { StreamEvent } from "@zenshi/ai";
-import { ZenshiAgent, type AgentEvent, type CoreTool, type StreamGeneratorFn } from "../src/index.js";
+import {
+  ZenshiAgent,
+  type AgentEvent,
+  type CoreTool,
+  type StreamGeneratorFn,
+  type ToolGuard,
+} from "../src/index.js";
 
 describe("Issue #54 mid-turn steering & interrupt recovery", () => {
   it("skips tool #0 cleanly when steering is already queued before tool execution starts", async () => {
@@ -224,6 +230,98 @@ describe("Issue #54 mid-turn steering & interrupt recovery", () => {
     expect(events.some((e) => e.type === "tool_skipped" && e.id === "tc_next")).toBe(true);
     expect(events.some((e) => e.type === "steering_injected")).toBe(true);
     expect(summary.finalText).toBe("Recovered: Stop slow_op and summarize now");
+  });
+
+  it("skips tool dispatch when interrupt steering arrives during async guard preparation", async () => {
+    const executedTools: string[] = [];
+    let agentRef: ZenshiAgent | null = null;
+    let guardSteered = false;
+    let guardSawAbort = false;
+
+    const probeTool: CoreTool = {
+      schema: {
+        name: "preflight_probe",
+        description: "Probe tool for pre-dispatch steering.",
+        parameters: { type: "object", properties: {} },
+      },
+      concurrency: "parallel",
+      async execute() {
+        executedTools.push("preflight_probe");
+        return { content: "ran", isError: false };
+      },
+    };
+
+    const guard: ToolGuard = {
+      async beforeToolCall(ctx) {
+        if (!guardSteered && ctx.toolName === "preflight_probe") {
+          guardSteered = true;
+          await Promise.resolve();
+          agentRef!.steer("Stop before dispatch and answer directly", { interrupt: true });
+          guardSawAbort = ctx.signal?.aborted === true;
+        }
+        return { action: "allow" };
+      },
+    };
+
+    let callIndex = 0;
+    const streamFn: StreamGeneratorFn = async function* (req): AsyncIterable<StreamEvent> {
+      callIndex += 1;
+      if (callIndex === 1) {
+        yield {
+          type: "tool_call_end",
+          id: "tc_preflight_0",
+          name: "preflight_probe",
+          argumentsJson: "{}",
+          arguments: {},
+        };
+        yield {
+          type: "tool_call_end",
+          id: "tc_preflight_1",
+          name: "preflight_probe",
+          argumentsJson: "{}",
+          arguments: {},
+        };
+        yield { type: "done", stopReason: "tool_use" };
+        return;
+      }
+
+      const lastUser = req.messages.filter((m) => m.role === "user").at(-1);
+      const textPart = lastUser?.content.find((p) => p.type === "text");
+      const received = textPart && textPart.type === "text" ? textPart.text : "";
+      yield { type: "text_delta", text: `Recovered: ${received}` };
+      yield { type: "done", stopReason: "end_turn" };
+    };
+
+    const agent = new ZenshiAgent({
+      cwd: process.cwd(),
+      model: "mock-model",
+      streamFn,
+      extraTools: [probeTool],
+      toolGuard: guard,
+    });
+    agentRef = agent;
+
+    const events: AgentEvent[] = [];
+    agent.subscribe((event) => {
+      events.push(event);
+    });
+
+    const summary = await agent.prompt("run preflight probe");
+
+    expect(executedTools).toEqual([]);
+    expect(guardSawAbort).toBe(true);
+    expect(
+      events
+        .filter((event) => event.type === "tool_execution_end")
+        .map((event) => event.id),
+    ).toEqual(["tc_preflight_0", "tc_preflight_1"]);
+    expect(
+      events
+        .filter((event) => event.type === "tool_execution_end")
+        .every((event) => event.result.isError),
+    ).toBe(true);
+    expect(events.some((event) => event.type === "steering_injected")).toBe(true);
+    expect(summary.finalText).toBe("Recovered: Stop before dispatch and answer directly");
   });
 
   it("wakes idle agent when steer({ wakeIfIdle: true }) is invoked", async () => {
