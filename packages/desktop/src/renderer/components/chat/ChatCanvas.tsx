@@ -4664,6 +4664,25 @@ function PendingQuestionCard({
   );
 }
 
+export function observeUserPromptClamp(
+  text: HTMLParagraphElement,
+  onChange: (needsClamp: boolean) => void,
+): (() => void) | undefined {
+  // Width presets and pane resizes can reflow a memoized prompt without changing its text.
+  let needsClamp: boolean | undefined;
+  const measure = () => {
+    const next = text.scrollHeight > 300;
+    if (next === needsClamp) return;
+    needsClamp = next;
+    onChange(next);
+  };
+  measure();
+  if (typeof ResizeObserver === "undefined") return;
+  const observer = new ResizeObserver(measure);
+  observer.observe(text);
+  return () => observer.disconnect();
+}
+
 const ChatMessageRow = memo(function ChatMessageRow({
   msg,
   isActiveStreaming,
@@ -4743,7 +4762,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
 
   useLayoutEffect(() => {
     if (!isUser || editing || !userTextRef.current) return;
-    setUserPromptNeedsClamp(userTextRef.current.scrollHeight > 300);
+    return observeUserPromptClamp(userTextRef.current, setUserPromptNeedsClamp);
   }, [isUser, editing, msg.content]);
 
   // Zero-Reflow W3C `CSS.highlights` 4-Step Streaming Token Ink Fade (`240ms`, 0 wrapper nodes)

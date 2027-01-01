@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   ChatCanvas,
   FOLLOW_BOTTOM_THRESHOLD_PX,
@@ -10,6 +10,7 @@ import {
   classifyWheelScrollIntent,
   computeScrollBottomButtonVisible,
   isEditableEventTarget,
+  observeUserPromptClamp,
   shouldSuppressProgrammaticScroll,
 } from "../src/renderer/components/chat/ChatCanvas.js";
 import {
@@ -294,6 +295,38 @@ describe("Issues #88, #90, #91 regressions", () => {
     expect(html).not.toContain("max-w-[65ch]");
     expect(html).not.toContain("max-w-[68ch]");
     expect(html).toContain("max-width:920px");
+  });
+
+  it("#90: updates the prompt clamp when the same text reflows and stops observing on cleanup", () => {
+    const text = { scrollHeight: 340 };
+    const onChange = vi.fn();
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    let resize: (() => void) | undefined;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) {
+        resize = callback;
+      }
+      observe = observe;
+      disconnect = disconnect;
+    });
+    try {
+      const cleanup = observeUserPromptClamp(text as HTMLParagraphElement, onChange);
+      expect(onChange).toHaveBeenLastCalledWith(true);
+      resize?.();
+      expect(onChange).toHaveBeenCalledOnce();
+      text.scrollHeight = 300;
+      resize?.();
+      expect(onChange).toHaveBeenLastCalledWith(false);
+      text.scrollHeight = 301;
+      resize?.();
+      expect(onChange).toHaveBeenLastCalledWith(true);
+      expect(observe).toHaveBeenCalledWith(text);
+      cleanup?.();
+      expect(disconnect).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("#91: removes max={32} cap in SettingsView and updates i18n copy", () => {
