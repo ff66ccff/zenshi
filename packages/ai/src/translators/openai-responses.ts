@@ -191,6 +191,46 @@ function parseReasoningEffort(raw: unknown): ReasoningEffort | undefined {
   return undefined;
 }
 
+/** Match explicit capability errors against the payload actually sent after request hooks. */
+export function classifyPersistentRejection(
+  bodyText: string,
+  sent: unknown,
+): "background" | "clock" | undefined {
+  if (!isRecord(sent)) return undefined;
+  let message = bodyText;
+  let param: string | undefined;
+  let code: string | undefined;
+  try {
+    const parsed: unknown = JSON.parse(bodyText);
+    if (isRecord(parsed)) {
+      const error = isRecord(parsed.error) ? parsed.error : parsed;
+      message = asString(error.message) ?? asString(parsed.error) ?? "";
+      param = asString(error.param);
+      code = asString(error.code);
+    }
+  } catch {
+    // Some compatible endpoints return a plain text error.
+  }
+
+  const unsupportedClock =
+    /(?:unsupported|unknown|invalid)\s+tool\s+type\s*:?\s*['"`]?clock\b/i.test(message) ||
+    /(?:tool\s+type\s+['"`]?clock['"`]?|['"`]?clock['"`]?\s+tool)\s+(?:is\s+)?(?:unsupported|not supported)/i.test(message);
+  const tools = asArray(sent.tools) ?? [];
+  const clockIndex = tools.findIndex((tool) => isRecord(tool) && tool.type === "clock");
+  if (
+    clockIndex >= 0 &&
+    (unsupportedClock || (param === `tools[${clockIndex}].type` && code === "unsupported_value"))
+  ) {
+    return "clock";
+  }
+
+  const unsupportedBackground =
+    /(?:(?:unsupported|unknown) parameter|unrecognized request argument(?: supplied)?)\s*:?\s*['"`]?background\b/i.test(message) ||
+    /\bbackground['"`]?\s+(?:is\s+)?(?:unsupported|not supported)/i.test(message) ||
+    (param === "background" && (code === "unsupported_parameter" || code === "unknown_parameter"));
+  return sent.background === true && unsupportedBackground ? "background" : undefined;
+}
+
 export const openaiResponsesTranslator: ProtocolTranslator = {
   dialect: "openai-responses",
 

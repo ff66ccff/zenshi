@@ -107,6 +107,21 @@ const router = new SmartRouter({
 
 ---
 
+## Persistent Reasoning on Responses Endpoints
+
+With `persistentReasoning: true`, the router requests background execution and includes
+the hosted `clock` tool. If a Responses endpoint explicitly rejects `background` with
+HTTP 400 or 422, the router retries once in the foreground on that endpoint. It keeps
+streaming, the persistent reasoning deadline, and the hosted tool.
+
+If the endpoint rejects the hosted `clock`, the router skips it for the rest of the
+request and can try the next configured endpoint. If there is no fallback, the stream
+reports `PERSISTENT_REASONING_UNSUPPORTED`. Disable persistent reasoning or choose an
+endpoint that supports the hosted tool. These compatibility decisions apply only to
+the current request and do not put the account into cooldown.
+
+---
+
 ## Optional Local Loopback HTTP Gateway
 
 Run `createLocalGateway()` when external local tools or IDE scripts need a unified local proxy over your Zenshi routing groups:

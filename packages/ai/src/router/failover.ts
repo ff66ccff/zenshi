@@ -19,6 +19,7 @@ import {
 import { parseSseStream } from "../sse.js";
 import type { RouteTelemetryBus } from "../telemetry.js";
 import { getTranslator } from "../translators/index.js";
+import { classifyPersistentRejection } from "../translators/openai-responses.js";
 import { UPSTREAM_GRAMMAR_FAULT_RE } from "../translators/types.js";
 import {
   parseRetryAfterMs,
@@ -641,6 +642,7 @@ export async function* executeWithFailover(
   const MAX_COMPACTIONS_PER_REQ = 2;
   const triedKeysByEndpoint = new Map<string, Set<string>>();
   const compatFallbackUsed = new Set<string>();
+  const foregroundEndpoints = new Set<string>();
 
   const estimateReservationUsd = (endpoint: ModelEndpoint): number => {
     if (
@@ -825,6 +827,7 @@ export async function* executeWithFailover(
     let ttftMs: number | undefined;
     let finalUsage: TokenUsage = EMPTY_USAGE;
     let attemptError: StreamErrorInfo | undefined;
+    let persistentRejection: "background" | "clock" | undefined;
 
     try {
       const translator = getTranslator(endpoint.dialect);
@@ -861,6 +864,10 @@ export async function* executeWithFailover(
           ...(endpoint.pricing !== undefined ? { pricing: endpoint.pricing } : {}),
         },
       );
+
+      // Encoding produces a fresh body. Keep the deadline, hosted clock and ordinary
+      // compatibility settings intact when switching to foreground streaming.
+      if (foregroundEndpoints.has(endpoint.id)) delete outboundReq.body.background;
 
       let finalUrl = outboundReq.url;
       let finalHeaders = applyDefaultClientIdentityHeaders(outboundReq.headers);
@@ -927,6 +934,22 @@ export async function* executeWithFailover(
       if (!response.ok) {
         const bodyText = await response.text().catch(() => "");
         attemptError = classifyHttpFailure(response.status, bodyText, response.headers, responseNow);
+        if (
+          endpoint.dialect === "openai-responses" &&
+          request.persistentReasoning &&
+          (response.status === 400 || response.status === 422)
+        ) {
+          persistentRejection = classifyPersistentRejection(bodyText, finalBody);
+          if (persistentRejection === "clock") {
+            attemptError = {
+              ...attemptError,
+              code: "PERSISTENT_REASONING_UNSUPPORTED",
+              message:
+                "Persistent reasoning requires the hosted clock tool. " +
+                "Disable persistent reasoning or choose a compatible endpoint.",
+            };
+          }
+        }
       } else {
         const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
         const decodeCtx = {
@@ -1118,7 +1141,8 @@ export async function* executeWithFailover(
     if (attemptError) {
       lastError = attemptError;
 
-      if (attemptError.code !== "ABORTED") {
+      // A rejected feature says nothing about the health of this account.
+      if (attemptError.code !== "ABORTED" && !persistentRejection) {
         pool.recordFailure(endpoint.id, {
           ...(attemptError.statusCode !== undefined
             ? { statusCode: attemptError.statusCode }
@@ -1132,15 +1156,17 @@ export async function* executeWithFailover(
         });
       }
 
-      // 0. Automatic compatibility retry on the same endpoint (strips optional beta /
-      //    output_config / prompt_cache_key / stream_options / max_completion_tokens / strict
-      //    schema extensions on HTTP 400 rejects or mid-stream upstream grammar compiler crashes).
-      if (
-        !hasCommittedOutput &&
+      // Foreground streaming and general schema compatibility are independent, each
+      // attempted at most once per endpoint. Never drop the required hosted clock.
+      const retryInForeground =
+        persistentRejection === "background" && !foregroundEndpoints.has(endpoint.id);
+      const retryWithCompat =
+        !persistentRejection &&
         !compatFallbackUsed.has(endpoint.id) &&
-        isCompatPayloadReject(attemptError)
-      ) {
-        compatFallbackUsed.add(endpoint.id);
+        isCompatPayloadReject(attemptError);
+      if (!hasCommittedOutput && (retryInForeground || retryWithCompat)) {
+        if (retryInForeground) foregroundEndpoints.add(endpoint.id);
+        else compatFallbackUsed.add(endpoint.id);
         telemetry.emit("route:hop", {
           reqId,
           fromNode: endpoint.id,
@@ -1175,9 +1201,10 @@ export async function* executeWithFailover(
       }
 
       const hasUnusedDistinctCandidate = attemptIdx + 1 < orderedCandidates.length;
+      const compatibilityFailure = persistentRejection !== undefined || isCompatFallbackFailure(attemptError);
       if (
         !hasCommittedOutput &&
-        (attemptError.retryable || isCompatFallbackFailure(attemptError)) &&
+        (attemptError.retryable || compatibilityFailure) &&
         hasUnusedDistinctCandidate
       ) {
         const nextEndpoint = orderedCandidates[attemptIdx + 1]!;
@@ -1196,12 +1223,17 @@ export async function* executeWithFailover(
           reqId,
           fromNode: endpoint.id,
           toNode: nextEndpoint.id,
-          reason: isCompatFallbackFailure(attemptError)
+          reason: compatibilityFailure
             ? `compat_failover:http_${attemptError.statusCode}`
             : `failover:${attemptError.code}`,
           ...(attemptError.statusCode !== undefined ? { statusCode: attemptError.statusCode } : {}),
           timestamp: failoverTime,
         });
+        if (persistentRejection) {
+          // Don't cycle back to an incompatible endpoint on a later transient retry.
+          orderedCandidates.splice(attemptIdx, 1);
+          attemptIdx -= 1;
+        }
         continue;
       }
 
@@ -1286,6 +1318,7 @@ export async function* executeWithFailover(
       if (
         (!hasEmittedToolCall || allowMidStreamRetry) &&
         (!hasCommittedOutput || allowMidStreamRetry) &&
+        !persistentRejection &&
         (canRetryPluginForced || canRetryByPolicy) &&
         !callerSignal?.aborted
       ) {
