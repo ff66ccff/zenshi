@@ -967,6 +967,7 @@ export async function* runAgentLoop(
 
   let totalUsage: AiTokenUsage = EMPTY_USAGE;
   let totalTurns = 0;
+  let interruptedAtLimit = false;
   let totalToolCalls = 0;
   let lastStopReason: StopReason = "end_turn";
   let lastAssistantText = "";
@@ -995,6 +996,15 @@ export async function* runAgentLoop(
     }
     return total;
   };
+
+  const takeSteering = () => {
+    if (!config.hasSteering?.()) return;
+    const texts = config.drainSteering?.();
+    if (!texts?.length) return;
+    return { type: "steering_injected", text: texts.join("\n\n"), texts: [...texts] } as const;
+  };
+  const appendInstruction = (text: string) =>
+    session.appendMessage({ role: "user", content: [{ type: "text", text }] });
 
   outerLoop: while (totalTurns < maxTurns) {
     if (config.signal?.aborted) {
@@ -1420,16 +1430,18 @@ export async function* runAgentLoop(
         maxAttempts: 0,
         reason: "Interrupted active stream for user steering instruction.",
       };
-      if (config.hasSteering?.() && config.drainSteering) {
-        const steered = config.drainSteering();
-        if (steered.length > 0) {
-          const merged = steered.join("\n\n");
-          await session.appendMessage({
-            role: "user",
-            content: [{ type: "text", text: merged }],
-          });
-          yield { type: "steering_injected", text: merged, texts: [...steered] };
-        }
+      if (config.signal?.aborted) {
+        lastStopReason = "cancelled";
+        break outerLoop;
+      }
+      if (totalTurns >= maxTurns) {
+        interruptedAtLimit = true;
+        break outerLoop;
+      }
+      const steering = takeSteering();
+      if (steering) {
+        await appendInstruction(steering.text);
+        yield steering;
       }
       continue outerLoop;
     }
@@ -2028,18 +2040,15 @@ export async function* runAgentLoop(
       break outerLoop;
     }
 
-    // Inject steering instructions immediately before the next turn
-    if (config.hasSteering?.() && config.drainSteering) {
-      const steered = config.drainSteering();
-      if (steered.length > 0) {
-        const merged = steered.join("\n\n");
-        await session.appendMessage({
-          role: "user",
-          content: [{ type: "text", text: merged }],
-        });
-        yield { type: "steering_injected", text: merged, texts: [...steered] };
-        continue outerLoop;
-      }
+    // Dequeuing commits a user message and announces it to the host. Only do
+    // that when the loop has room to send another request.
+    if (totalTurns >= maxTurns) break outerLoop;
+
+    const steering = takeSteering();
+    if (steering) {
+      await appendInstruction(steering.text);
+      yield steering;
+      continue outerLoop;
     }
 
     // If tools executed this turn, continue inner loop so model sees tool results
@@ -2052,8 +2061,7 @@ export async function* runAgentLoop(
     if (
       turnStopReason === "max_tokens" &&
       !config.signal?.aborted &&
-      tokenContinuationCount < maxTokenContinuations &&
-      totalTurns < maxTurns
+      tokenContinuationCount < maxTokenContinuations
     ) {
       tokenContinuationCount += 1;
       await session.appendMessage({
@@ -2071,19 +2079,9 @@ export async function* runAgentLoop(
       tokenContinuationCount = 0;
     }
 
-    // Current turn settled with no tool calls — check follow-up queue
-    const nextFollowUp = config.dequeueFollowUp?.();
-    if (nextFollowUp !== undefined && nextFollowUp.length > 0) {
-      await session.appendMessage({
-        role: "user",
-        content: [{ type: "text", text: nextFollowUp }],
-      });
-      yield { type: "followup_started", text: nextFollowUp };
-      continue outerLoop;
-    }
-
-    // Evaluate turn-end stop gate (standing /goal loop, quality gates, Stop hooks, verify-on-stop)
-    if (config.onStopGate && !config.signal?.aborted && totalTurns < maxTurns) {
+    // Follow-ups already in the queue take precedence over running the stop gate.
+    let nextFollowUp = config.dequeueFollowUp?.();
+    if (!nextFollowUp && config.onStopGate) {
       const gateDecision = await config.onStopGate({
         sessionId,
         cwd,
@@ -2095,44 +2093,33 @@ export async function* runAgentLoop(
         verifiedSinceLastMutation,
         ...(config.signal !== undefined ? { signal: config.signal } : {}),
       });
-      if (
-        gateDecision &&
-        gateDecision.continueTurn &&
-        gateDecision.continuePrompt &&
-        gateDecision.continuePrompt.trim().length > 0 &&
-        !config.signal?.aborted
-      ) {
-        const nudge = gateDecision.continuePrompt.trim();
-        await session.appendMessage({
-          role: "user",
-          content: [{ type: "text", text: nudge }],
-        });
-        yield { type: "followup_started", text: nudge };
-        continue outerLoop;
+      if (config.signal?.aborted) {
+        lastStopReason = "cancelled";
+        break outerLoop;
+      }
+
+      nextFollowUp = gateDecision?.continueTurn ? gateDecision.continuePrompt?.trim() : undefined;
+      if (!nextFollowUp) {
+        // A settling gate may have awaited hooks while the user queued more work.
+        const lateSteering = takeSteering();
+        if (lateSteering) {
+          await appendInstruction(lateSteering.text);
+          yield lateSteering;
+          continue outerLoop;
+        }
+        nextFollowUp = config.dequeueFollowUp?.();
       }
     }
 
-    // Catch any steering instruction that arrived during onStopGate before exiting.
-    if (!config.signal?.aborted && config.hasSteering?.() && config.drainSteering) {
-      const lateSteered = config.drainSteering();
-      if (lateSteered.length > 0) {
-        const merged = lateSteered.join("\n\n");
-        await session.appendMessage({
-          role: "user",
-          content: [{ type: "text", text: merged }],
-        });
-        yield { type: "steering_injected", text: merged, texts: [...lateSteered] };
-        continue outerLoop;
-      }
-    }
-
-    break outerLoop;
+    if (!nextFollowUp) break outerLoop;
+    await appendInstruction(nextFollowUp);
+    yield { type: "followup_started", text: nextFollowUp };
   }
 
   if (
     totalTurns >= maxTurns &&
     !config.signal?.aborted &&
-    lastStopReason === "tool_use"
+    (lastStopReason === "tool_use" || interruptedAtLimit)
   ) {
     lastStopReason = "error";
     yield {
