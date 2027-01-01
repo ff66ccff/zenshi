@@ -47,7 +47,8 @@ import {
 } from "./types.js";
 
 interface ActiveFnCall {
-  readonly itemId: string;
+  itemId: string | undefined;
+  sourceCallId: string | undefined;
   readonly callId: string;
   readonly name: string;
   readonly index: number;
@@ -528,6 +529,25 @@ function encodeInputItems(req: GenerationRequest): Record<string, unknown>[] {
   return items;
 }
 
+function* emitFnSnapshot(fn: ActiveFnCall, snapshot?: string): Generator<StreamEvent> {
+  if (fn.closed) return;
+
+  // The Chat encoder builds arguments entirely from deltas.
+  // Only an exact prefix is safe to extend once the earlier bytes are on the wire.
+  if (snapshot) {
+    const prefix = fn.chunks.join("");
+    if (snapshot.length > prefix.length && snapshot.startsWith(prefix)) {
+      yield {
+        type: "tool_call_delta",
+        id: fn.callId,
+        argumentsDelta: snapshot.slice(prefix.length),
+        index: fn.index,
+      };
+    }
+  }
+  yield finalizeFnCall(fn, snapshot);
+}
+
 function finalizeFnCall(fn: ActiveFnCall, overrideArgs?: string): StreamEvent {
   fn.closed = true;
   const rawArgs = overrideArgs !== undefined && overrideArgs.length > 0
@@ -745,7 +765,9 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     ctx?: DecodeStreamContext,
   ): AsyncIterable<StreamEvent> {
     const byItemId = new Map<string, ActiveFnCall>();
+    const byCallId = new Map<string, ActiveFnCall>();
     const byOutputIndex = new Map<number, ActiveFnCall>();
+    let nextToolIndex = 0;
     let responseId: string | undefined;
     let lastStatus: string | undefined;
     let model = ctx?.model;
@@ -755,6 +777,65 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     let sawThinkingDelta = false;
     let sawCurrentReasoningPartDelta = false;
     let emittedDone = false;
+
+    function findFnCall(itemId: string | undefined, index: number | undefined, callId?: string) {
+      // Final output can be reordered or omit item IDs. Prefer stable identifiers.
+      const known =
+        (itemId ? byItemId.get(itemId) : undefined) ??
+        (callId ? byCallId.get(callId) : undefined);
+      if (known || index === undefined) return known;
+
+      // An index may identify an anonymous call, but must never override a known ID.
+      const indexed = byOutputIndex.get(index);
+      if (itemId && indexed?.itemId && indexed.itemId !== itemId) return undefined;
+      if (callId && indexed?.sourceCallId && indexed.sourceCallId !== callId) return undefined;
+      return indexed;
+    }
+
+    function* acceptFnItem(
+      item: Record<string, unknown>,
+      outputIndex: number | undefined,
+      done: boolean,
+    ): Generator<StreamEvent> {
+      const itemId = asString(item.id);
+      const callId = asString(item.call_id);
+      let fn = findFnCall(itemId, outputIndex, callId);
+      let args = asString(item.arguments);
+      if (!fn) {
+        const index = outputIndex === undefined || byOutputIndex.has(outputIndex)
+          ? nextToolIndex
+          : outputIndex;
+        nextToolIndex = Math.max(nextToolIndex, index + 1);
+        const id = callId ?? itemId ?? `call_${index}`;
+        fn = {
+          itemId,
+          sourceCallId: callId,
+          callId: id,
+          name: asString(item.name) ?? "",
+          index,
+          chunks: [],
+          closed: false,
+        };
+        sawToolCalls = true;
+        byItemId.set(itemId ?? id, fn);
+        byCallId.set(fn.callId, fn);
+        byOutputIndex.set(index, fn);
+        yield { type: "tool_call_start", id, name: fn.name, index };
+        args ??= "{}";
+      } else {
+        // Learn late identifiers without changing the ID already sent to the client.
+        if (itemId && !fn.itemId) {
+          byItemId.delete(fn.callId);
+          fn.itemId = itemId;
+          byItemId.set(itemId, fn);
+        }
+        if (callId && !fn.sourceCallId) {
+          fn.sourceCallId = callId;
+          byCallId.set(callId, fn);
+        }
+      }
+      if (done) yield* emitFnSnapshot(fn, args);
+    }
 
     const isRetryableStreamError = (code: string | undefined, message: string): boolean => {
       const combined = `${code ?? ""} ${message}`;
@@ -849,98 +930,30 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           break;
         }
 
-        case "response.output_item.added": {
-          const item = isRecord(payload.item) ? payload.item : undefined;
-          if (item && item.type === "function_call") {
-            const index = asNumber(payload.output_index) ?? byOutputIndex.size;
-            const callId = asString(item.call_id) ?? asString(item.id) ?? `call_${index}`;
-            const itemId = asString(item.id) ?? callId;
-            const name = asString(item.name) ?? "";
-            const fn: ActiveFnCall = {
-              itemId,
-              callId,
-              name,
-              index,
-              chunks: [],
-              closed: false,
-            };
-            sawToolCalls = true;
-            byItemId.set(itemId, fn);
-            byOutputIndex.set(index, fn);
-            yield { type: "tool_call_start", id: callId, name, index };
-          }
-          break;
-        }
-
-        case "response.function_call_arguments.delta": {
-          const itemId = asString(payload.item_id);
-          const outputIndex = asNumber(payload.output_index);
-          const delta = asString(payload.delta);
-          const fn =
-            (itemId ? byItemId.get(itemId) : undefined) ??
-            (outputIndex !== undefined ? byOutputIndex.get(outputIndex) : undefined);
-
-          if (fn && delta && delta.length > 0) {
-            fn.chunks.push(delta);
-            yield {
-              type: "tool_call_delta",
-              id: fn.callId,
-              argumentsDelta: delta,
-              index: fn.index,
-            };
-          }
-          break;
-        }
-
+        case "response.function_call_arguments.delta":
         case "response.function_call_arguments.done": {
-          const itemId = asString(payload.item_id);
-          const outputIndex = asNumber(payload.output_index);
-          const fn =
-            (itemId ? byItemId.get(itemId) : undefined) ??
-            (outputIndex !== undefined ? byOutputIndex.get(outputIndex) : undefined);
-          if (fn && !fn.closed) {
-            yield finalizeFnCall(fn, asString(payload.arguments));
+          const fn = findFnCall(asString(payload.item_id), asNumber(payload.output_index));
+          if (!fn || fn.closed) break;
+          if (eventType === "response.function_call_arguments.done") {
+            yield* emitFnSnapshot(fn, asString(payload.arguments));
+          } else {
+            const delta = asString(payload.delta);
+            if (delta) {
+              fn.chunks.push(delta);
+              yield { type: "tool_call_delta", id: fn.callId, argumentsDelta: delta, index: fn.index };
+            }
           }
           break;
         }
 
+        case "response.output_item.added":
         case "response.output_item.done": {
           const item = isRecord(payload.item) ? payload.item : undefined;
+          const done = eventType === "response.output_item.done";
           if (item && item.type === "function_call") {
-            const itemId = asString(item.id);
-            const outputIndex = asNumber(payload.output_index) ?? byOutputIndex.size;
-            let fn =
-              (itemId ? byItemId.get(itemId) : undefined) ??
-              byOutputIndex.get(outputIndex);
-            if (!fn) {
-              const callId = asString(item.call_id) ?? itemId ?? `call_${outputIndex}`;
-              const resolvedItemId = itemId ?? callId;
-              const name = asString(item.name) ?? "";
-              const rawArgs = asString(item.arguments) ?? "{}";
-              fn = {
-                itemId: resolvedItemId,
-                callId,
-                name,
-                index: outputIndex,
-                chunks: rawArgs ? [rawArgs] : [],
-                closed: false,
-              };
-              sawToolCalls = true;
-              byItemId.set(resolvedItemId, fn);
-              byOutputIndex.set(outputIndex, fn);
-              yield { type: "tool_call_start", id: callId, name, index: outputIndex };
-              if (rawArgs.length > 0) {
-                yield {
-                  type: "tool_call_delta",
-                  id: callId,
-                  argumentsDelta: rawArgs,
-                  index: outputIndex,
-                };
-              }
-            }
-            if (!fn.closed) {
-              yield finalizeFnCall(fn, asString(item.arguments));
-            }
+            yield* acceptFnItem(item, asNumber(payload.output_index), done);
+          } else if (!done) {
+            break;
           } else if (item && item.type === "reasoning" && !sawThinkingDelta) {
             const summaries = asArray(item.summary) ?? [];
             for (const s of summaries) {
@@ -989,36 +1002,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
                 }
               }
             } else if (outItem.type === "function_call") {
-              const itemId = asString(outItem.id);
-              const existing =
-                (itemId ? byItemId.get(itemId) : undefined) ?? byOutputIndex.get(idx);
-              if (!existing) {
-                const callId = asString(outItem.call_id) ?? itemId ?? `call_${idx}`;
-                const resolvedId = itemId ?? callId;
-                const name = asString(outItem.name) ?? "";
-                const rawArgs = asString(outItem.arguments) ?? "{}";
-                const fn: ActiveFnCall = {
-                  itemId: resolvedId,
-                  callId,
-                  name,
-                  index: idx,
-                  chunks: rawArgs ? [rawArgs] : [],
-                  closed: false,
-                };
-                sawToolCalls = true;
-                byItemId.set(resolvedId, fn);
-                byOutputIndex.set(idx, fn);
-                yield { type: "tool_call_start", id: callId, name, index: idx };
-                if (rawArgs.length > 0) {
-                  yield {
-                    type: "tool_call_delta",
-                    id: callId,
-                    argumentsDelta: rawArgs,
-                    index: idx,
-                  };
-                }
-                yield finalizeFnCall(fn, rawArgs);
-              }
+              yield* acceptFnItem(outItem, idx, true);
             }
           }
 

@@ -125,6 +125,12 @@ const address = await gateway.start();
 console.log("Local gateway listening on", address.url);
 ```
 
+When the gateway translates Responses SSE to Chat, some upstreams send the full
+tool arguments only at argument, item, or response completion. If the streamed
+arguments are an exact prefix, Zenshi forwards the missing suffix once. If they
+disagree, the final tool event uses the snapshot, but a streaming client cannot
+replace bytes it already received.
+
 **Security guarantees:**
 - Strictly rejects non-loopback bind hosts (only `127.0.0.1`, `::1`, and `localhost` are permitted).
 - Optional `localAuthToken` validates `Authorization: Bearer ...` or `x-api-key` headers for defense in depth.
