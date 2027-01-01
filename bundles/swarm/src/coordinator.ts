@@ -157,6 +157,14 @@ interface RunningWorkerHandle {
   readonly completion: Promise<void>;
 }
 
+async function abortWorkers(workers: readonly RunningWorkerHandle[]): Promise<void> {
+  // Releasing a slot wakes the queue. Signal every target before waiting for any of them.
+  for (const worker of workers) {
+    worker.controller.abort();
+  }
+  await Promise.allSettled(workers.map((worker) => worker.completion));
+}
+
 /**
  * SwarmRuntime coordinates file-backed board messaging (`board.jsonl`), roster
  * tracking (`members.json`), overview plan truth (`plan.json`), Git worktree
@@ -572,12 +580,14 @@ export class SwarmRuntime {
         acquired = await acquireWorkerSlot();
         if (!acquired || controller.signal.aborted) return;
         const currentBeforeStart = await this.roster.getMember(record.name).catch(() => undefined);
+        if (controller.signal.aborted) return;
         if (currentBeforeStart && currentBeforeStart.state !== "killed") {
           await this.roster
             .updateState(record.name, "working", { waitSince: null })
             .catch(() => undefined);
           this.onStateChange?.();
         }
+        if (controller.signal.aborted) return;
         await executor(ctx);
       } catch (err) {
         hitError = true;
@@ -832,14 +842,13 @@ export class SwarmRuntime {
       }
     }
 
+    const workers = targets
+      .map((member) => this.runningWorkers.get(member.name))
+      .filter((worker) => worker !== undefined);
+    await abortWorkers(workers);
+
     let lastCleanup: CleanupWorkspaceResult | undefined;
     for (const member of targets) {
-      const running = this.runningWorkers.get(member.name);
-      if (running) {
-        running.controller.abort();
-        await running.completion.catch(() => undefined);
-      }
-
       const handle =
         this.workspaces.get(member.name) ??
         (member.workspaceMode !== "inherit"
@@ -964,12 +973,7 @@ export class SwarmRuntime {
       this.cooldownWakeTimer = undefined;
     }
 
-    // Abort and settle every running in-process worker.
-    const active = [...this.runningWorkers.values()];
-    for (const worker of active) {
-      worker.controller.abort();
-    }
-    await Promise.allSettled(active.map((worker) => worker.completion));
+    await abortWorkers([...this.runningWorkers.values()]);
     this.runningWorkers.clear();
 
     const members = await this.roster.listMembers().catch(() => []);
