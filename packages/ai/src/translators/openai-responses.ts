@@ -228,18 +228,31 @@ function resolveRetrieveResponseUrl(baseUrl: string, responseId: string): string
   return `${responsesUrl}/${encodeURIComponent(responseId)}`;
 }
 
+// Node turns delays above a signed 32-bit integer into a 1 ms timer.
+function schedulePollTimer(ms: number, callback: () => void): () => void {
+  const maxDelay = 2_147_483_647;
+  let timer: ReturnType<typeof setTimeout>;
+  const schedule = (remaining: number): void => {
+    timer = remaining > maxDelay
+      ? setTimeout(() => schedule(remaining - maxDelay), maxDelay)
+      : setTimeout(callback, Math.ceil(remaining));
+  };
+  schedule(ms);
+  return () => clearTimeout(timer);
+}
+
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
   if (ms <= 0) return Promise.resolve(!signal?.aborted);
   if (signal?.aborted) return Promise.resolve(false);
   return new Promise<boolean>((resolve) => {
     const onAbort = (): void => {
-      clearTimeout(timer);
+      cancelTimer();
       resolve(false);
     };
-    const timer = setTimeout(() => {
+    const cancelTimer = schedulePollTimer(ms, () => {
       signal?.removeEventListener("abort", onAbort);
       resolve(true);
-    }, ms);
+    });
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
@@ -288,45 +301,57 @@ export async function retrieveOpenAIResponse(options: {
   return json;
 }
 
+const POLL_TIMEOUT = Symbol("poll timeout");
+
+// Bound both fetch and response body consumption. A custom fetch may ignore
+// cancellation, so settle the wait independently and observe any late rejection.
+function retrieveForPoll(
+  options: PollBackgroundResponseOptions,
+  remainingMs: number,
+): Promise<Record<string, unknown>> {
+  const controller = new AbortController();
+  let cancelTimer: () => void;
+  let onAbort: () => void;
+  return new Promise<Record<string, unknown>>((resolve, reject) => {
+    const stop = (reason: unknown): void => {
+      reject(reason);
+      controller.abort(reason);
+    };
+    onAbort = () => stop(options.signal?.reason);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    cancelTimer = schedulePollTimer(remainingMs, () => stop(POLL_TIMEOUT));
+    retrieveOpenAIResponse({ ...options, signal: controller.signal }).then(resolve, reject);
+  }).finally(() => {
+    cancelTimer();
+    options.signal?.removeEventListener("abort", onAbort);
+  });
+}
+
 /**
  * Poll a background OpenAI Responses job until it reaches a terminal status
  * (`completed`, `incomplete`, `failed`, or `cancelled`), emitting IR stream events.
+ * The polling budget includes retrieval, body reads and waits between requests.
  */
 export async function* pollBackgroundResponse(
   options: PollBackgroundResponseOptions,
 ): AsyncIterable<StreamEvent> {
   const pollIntervalMs = Math.max(0, options.pollIntervalMs ?? 1_500);
   const maxPollMs = Math.max(1, options.maxPollMs ?? 30 * 60 * 1_000);
-  const startedAt = Date.now();
+  const deadline = Date.now() + maxPollMs;
   const decodeCtx: DecodeStreamContext = {
     ...(options.model !== undefined ? { model: options.model } : {}),
     ...(options.pricing !== undefined ? { pricing: options.pricing } : {}),
   };
 
-  while (true) {
-    if (options.signal?.aborted) {
-      yield {
-        type: "error",
-        error: {
-          code: "ABORTED",
-          message: "Background response polling aborted",
-          retryable: false,
-        },
-      };
-      return;
-    }
+  while (!options.signal?.aborted) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
 
     let body: Record<string, unknown>;
     try {
-      body = await retrieveOpenAIResponse({
-        baseUrl: options.baseUrl,
-        responseId: options.responseId,
-        ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
-        ...(options.headers !== undefined ? { headers: options.headers } : {}),
-        ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
-        ...(options.signal !== undefined ? { signal: options.signal } : {}),
-      });
+      body = await retrieveForPoll(options, remainingMs);
     } catch (err) {
+      if (err === POLL_TIMEOUT || Date.now() >= deadline) break;
       if (isAbortLikeError(err, options.signal)) {
         yield {
           type: "error",
@@ -352,8 +377,10 @@ export async function* pollBackgroundResponse(
       return;
     }
 
+    if (options.signal?.aborted || Date.now() >= deadline) break;
     const status = asString(body.status)?.toLowerCase() ?? "";
     options.onStatus?.(status);
+    if (options.signal?.aborted) break;
 
     if (status === "completed" || status === "incomplete") {
       const events = openaiResponsesTranslator.decodeJsonResponse(body, decodeCtx);
@@ -395,31 +422,25 @@ export async function* pollBackgroundResponse(
       return;
     }
 
-    if (Date.now() - startedAt >= maxPollMs) {
-      yield {
-        type: "error",
-        error: {
-          code: "REQUEST_TIMEOUT",
-          message: `Background response "${options.responseId}" did not complete within ${maxPollMs}ms`,
-          retryable: true,
-        },
-      };
-      return;
-    }
-
-    const ok = await sleepAbortable(pollIntervalMs, options.signal);
-    if (!ok) {
-      yield {
-        type: "error",
-        error: {
-          code: "ABORTED",
-          message: "Background response polling aborted",
-          retryable: false,
-        },
-      };
-      return;
-    }
+    const delay = Math.min(pollIntervalMs, deadline - Date.now());
+    if (!(await sleepAbortable(delay, options.signal))) break;
   }
+
+  if (options.signal?.aborted) {
+    yield {
+      type: "error",
+      error: { code: "ABORTED", message: "Background response polling aborted", retryable: false },
+    };
+    return;
+  }
+  yield {
+    type: "error",
+    error: {
+      code: "REQUEST_TIMEOUT",
+      message: `Background response "${options.responseId}" did not complete within ${maxPollMs}ms`,
+      retryable: true,
+    },
+  };
 }
 
 function parseResponsesUsage(raw: unknown, ctx?: DecodeStreamContext): TokenUsage | undefined {

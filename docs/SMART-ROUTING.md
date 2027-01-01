@@ -103,6 +103,7 @@ const router = new SmartRouter({
 
 - **HTTP Error Classification (`classifyHttpFailure`):** Rate limits (`429`), authentication failures (`401`/`403`), and upstream outages (`5xx`) automatically put the offending endpoint into cooldown (honoring HTTP `Retry-After` via `parseRetryAfterMs()`).
 - **TTFT & Overall Timeouts:** Stalled streams trigger `TtftTimeoutError` or `RequestTimeoutError`, allowing `executeWithFailover()` to seamlessly hop to the next healthy candidate before the first token is emitted.
+- **Responses background polling** starts when a persistent Responses stream ends with a queued or in-progress job ID. The `maxPollMs` option on `pollBackgroundResponse()` covers all retrieval requests, body reads and waits from the start of polling (30 minutes by default). Expiry aborts the active retrieval and emits a retryable `REQUEST_TIMEOUT`. Caller cancellation emits a non-retryable `ABORTED`. Neither action cancels the remote job.
 - **No-Duplicate Guarantee:** Once downstream tokens have already streamed to the caller, failover avoids re-emitting duplicate partial outputs and emits a structured error event instead.
 
 ---
