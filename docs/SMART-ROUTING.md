@@ -99,6 +99,13 @@ const router = new SmartRouter({
 
 ## Multi-Account Pooling & Automatic Failover
 
+Each endpoint can limit concurrent requests with `maxConcurrency` and pace dispatches
+with `requestsPerMinute` or `minIntervalMs`. The RPM limit uses a rolling 60-second
+window and defaults to evenly spaced starts. An explicit `minIntervalMs` replaces
+that default spacing while the rolling limit still applies. For example, with
+`requestsPerMinute: 2` and `minIntervalMs: 90000`, the next dispatch must wait at
+least 90 seconds even though the previous start has left the one-minute window.
+
 `AccountPool` tracks live `EndpointHealthSnapshot` records (`healthy`, `cooldown`, `disabled`), active concurrency, latency, error streaks, and cooldown expiry timestamps:
 
 - **HTTP Error Classification (`classifyHttpFailure`):** Rate limits (`429`), authentication failures (`401`/`403`), and upstream outages (`5xx`) automatically put the offending endpoint into cooldown (honoring HTTP `Retry-After` via `parseRetryAfterMs()`).

@@ -1397,7 +1397,7 @@ export class AccountPool {
         const timer = setTimeout(() => {
           signal?.removeEventListener("abort", onAbort);
           resolve(true);
-        }, ms);
+        }, Math.min(ms, 2_147_483_647)); // Longer delays overflow to 1 ms in Node.
         signal?.addEventListener("abort", onAbort, { once: true });
       });
     };
@@ -1424,21 +1424,16 @@ export class AccountPool {
       }
 
       const now = this.clock();
-      let delayMs = 0;
-      if (rpmLimit > 0) {
-        const cutoff = now - 60_000;
-        while (state.recentDispatchTimes.length > 0 && state.recentDispatchTimes[0]! <= cutoff) {
-          state.recentDispatchTimes.shift();
-        }
-        if (state.recentDispatchTimes.length >= rpmLimit) {
-          delayMs = Math.max(delayMs, state.recentDispatchTimes[0]! + 60_000 - now + 15);
-        }
-      }
-      if (minIntervalMs > 0 && state.recentDispatchTimes.length > 0) {
-        const lastAt = state.recentDispatchTimes[state.recentDispatchTimes.length - 1]!;
-        if (now - lastAt < minIntervalMs) {
-          delayMs = Math.max(delayMs, lastAt + minIntervalMs - now);
-        }
+      const times = state.recentDispatchTimes;
+      const cutoff = now - 60_000;
+      // Spacing can outlast the rolling minute. Keep the last start until we dispatch.
+      const lastAt = times.at(-1);
+      let delayMs = lastAt !== undefined && minIntervalMs > 0 ? lastAt + minIntervalMs - now : 0;
+      // For a limit of N, the Nth most recent start must expire before we can
+      // dispatch again, even if the endpoint's limit was just lowered.
+      const quotaStart = rpmLimit > 0 ? times.at(-rpmLimit) : undefined;
+      if (quotaStart !== undefined && quotaStart > cutoff) {
+        delayMs = Math.max(delayMs, quotaStart + 60_000 - now + 15);
       }
 
       if (delayMs > 0) {
@@ -1449,7 +1444,13 @@ export class AccountPool {
 
       state.dispatchInflight += 1;
       if (rpmLimit > 0 || minIntervalMs > 0) {
-        state.recentDispatchTimes.push(this.clock());
+        // Preserve the last minute if RPM is enabled later. Reclaim expired
+        // starts in batches so a busy endpoint need not shift the array per grant.
+        const midpoint = times[Math.floor(times.length / 2)];
+        if (midpoint !== undefined && midpoint <= cutoff) {
+          state.recentDispatchTimes = times.filter((at) => at > cutoff);
+        }
+        state.recentDispatchTimes.push(now);
       }
       let released = false;
       return () => {
