@@ -17,6 +17,8 @@ Every request can enter or exit Zenshi in any of 4 supported wire protocols (`SU
 
 Translators preserve streaming text deltas, reasoning/thinking deltas, tool call arguments, cache-control hints, and token usage accounting symmetrically across dialects using a zero-dependency SSE parser and encoder (`parseSseStream`, `SseDecoder`, `formatSseEvent`).
 
+For OpenAI Chat relays that put reasoning in a leading `<think>...</think>` block, the translator skips one optional LF or CRLF immediately after each tag, even across deltas. A lone CR and additional line breaks are preserved. In streams, explicit `reasoning_content` or `reasoning` makes subsequent content literal unless an inline block has already opened. In that case the translator continues reading the block through its closing tag.
+
 ---
 
 ## Configuring Endpoints, Pools & 6 Routing Strategies

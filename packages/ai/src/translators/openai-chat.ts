@@ -311,46 +311,61 @@ export function createThinkTagStreamSplitter(): {
   push(chunk: string): ThinkTagSplitChunk;
   flush(): ThinkTagSplitChunk;
 } {
+  const { push, flush } = createChatContentSplitter();
+  return { push, flush };
+}
+
+function createChatContentSplitter() {
   const OPEN_TAG = "<think>";
   const CLOSE_TAG = "</think>";
   let state: "detect" | "thinking" | "passthrough" = "detect";
   let buffer = "";
-  let stripLeadingAfterClose = false;
+  let pendingBreak: "" | "\r" | undefined;
+
+  // A delta can end immediately after a tag or between the CR and LF that follow it.
+  function afterTag(value: string): string {
+    if (value === "" || value === "\r") {
+      pendingBreak = value;
+      return "";
+    }
+    pendingBreak = undefined;
+    return value.replace(/^\r?\n/, "");
+  }
+
+  function passThrough(): string {
+    state = "passthrough";
+    const text = buffer;
+    buffer = "";
+    return text;
+  }
 
   return {
+    // Explicit reasoning disables detection, but an open block still owns its closing tag.
+    useExplicitReasoning(): string {
+      return state === "detect" ? passThrough() : "";
+    },
+
     push(chunk: string): ThinkTagSplitChunk {
       if (!chunk) return { thinking: "", text: "" };
 
+      const content = pendingBreak === undefined ? chunk : afterTag(pendingBreak + chunk);
       if (state === "passthrough") {
-        let out = chunk;
-        if (stripLeadingAfterClose) {
-          out = out.replace(/^\r?\n/, "");
-          if (out.length > 0 || !/^\r?$/.test(chunk)) {
-            stripLeadingAfterClose = false;
-          }
-        }
-        return { thinking: "", text: out };
+        return { thinking: "", text: content };
       }
 
-      buffer += chunk;
+      buffer += content;
 
       if (state === "detect") {
         const trimmedStart = buffer.trimStart();
         if (trimmedStart.length === 0) {
           if (buffer.length > 32) {
-            state = "passthrough";
-            const flushed = buffer;
-            buffer = "";
-            return { thinking: "", text: flushed };
+            return { thinking: "", text: passThrough() };
           }
           return { thinking: "", text: "" };
         }
 
         if (!OPEN_TAG.startsWith(trimmedStart.slice(0, OPEN_TAG.length))) {
-          state = "passthrough";
-          const flushed = buffer;
-          buffer = "";
-          return { thinking: "", text: flushed };
+          return { thinking: "", text: passThrough() };
         }
 
         if (trimmedStart.length < OPEN_TAG.length) {
@@ -358,18 +373,13 @@ export function createThinkTagStreamSplitter(): {
         }
 
         state = "thinking";
-        buffer = trimmedStart.slice(OPEN_TAG.length).replace(/^\r?\n/, "");
+        buffer = afterTag(trimmedStart.slice(OPEN_TAG.length));
       }
 
       const closeIdx = buffer.indexOf(CLOSE_TAG);
       if (closeIdx !== -1) {
         const thinkingPart = buffer.slice(0, closeIdx);
-        let restText = buffer.slice(closeIdx + CLOSE_TAG.length);
-        if (restText.length === 0) {
-          stripLeadingAfterClose = true;
-        } else {
-          restText = restText.replace(/^\r?\n/, "");
-        }
+        const restText = afterTag(buffer.slice(closeIdx + CLOSE_TAG.length));
         buffer = "";
         state = "passthrough";
         return { thinking: thinkingPart, text: restText };
@@ -389,8 +399,9 @@ export function createThinkTagStreamSplitter(): {
     },
 
     flush(): ThinkTagSplitChunk {
-      if (!buffer) return { thinking: "", text: "" };
-      const remaining = buffer;
+      const remaining = pendingBreak ?? buffer;
+      pendingBreak = undefined;
+      if (!remaining) return { thinking: "", text: "" };
       buffer = "";
       if (state === "thinking") {
         return { thinking: remaining, text: "" };
@@ -402,7 +413,7 @@ export function createThinkTagStreamSplitter(): {
 }
 
 function splitStaticThinkTags(raw: string): ThinkTagSplitChunk {
-  const match = /^\s*<think>([\s\S]*?)<\/think>\r?\n?([\s\S]*)$/.exec(raw);
+  const match = /^\s*<think>([\s\S]*?)<\/think>(?:\r?\n)?([\s\S]*)$/.exec(raw);
   if (!match) {
     return { thinking: "", text: raw };
   }
@@ -581,8 +592,7 @@ export const openaiChatTranslator: ProtocolTranslator = {
     let sawToolCalls = false;
     let sawDoneSentinel = false;
     let emittedError = false;
-    let sawExplicitReasoningField = false;
-    const thinkSplitter = createThinkTagStreamSplitter();
+    const thinkSplitter = createChatContentSplitter();
 
     for await (const sse of sseEvents) {
       const payloadText = sse.data.trim();
@@ -650,22 +660,21 @@ export const openaiChatTranslator: ProtocolTranslator = {
       if (delta) {
         const reasoning = asString(delta.reasoning_content) ?? asString(delta.reasoning);
         if (reasoning && reasoning.length > 0) {
-          sawExplicitReasoningField = true;
+          const pendingText = thinkSplitter.useExplicitReasoning();
+          if (pendingText) {
+            yield { type: "text_delta", text: pendingText };
+          }
           yield { type: "thinking_delta", thinking: reasoning };
         }
 
         const content = asString(delta.content);
         if (content && content.length > 0) {
-          if (sawExplicitReasoningField) {
-            yield { type: "text_delta", text: content };
-          } else {
-            const split = thinkSplitter.push(content);
-            if (split.thinking.length > 0) {
-              yield { type: "thinking_delta", thinking: split.thinking };
-            }
-            if (split.text.length > 0) {
-              yield { type: "text_delta", text: split.text };
-            }
+          const split = thinkSplitter.push(content);
+          if (split.thinking.length > 0) {
+            yield { type: "thinking_delta", thinking: split.thinking };
+          }
+          if (split.text.length > 0) {
+            yield { type: "text_delta", text: split.text };
           }
         }
 
@@ -733,14 +742,12 @@ export const openaiChatTranslator: ProtocolTranslator = {
       return;
     }
 
-    if (!sawExplicitReasoningField) {
-      const tail = thinkSplitter.flush();
-      if (tail.thinking.length > 0) {
-        yield { type: "thinking_delta", thinking: tail.thinking };
-      }
-      if (tail.text.length > 0) {
-        yield { type: "text_delta", text: tail.text };
-      }
+    const tail = thinkSplitter.flush();
+    if (tail.thinking.length > 0) {
+      yield { type: "thinking_delta", thinking: tail.thinking };
+    }
+    if (tail.text.length > 0) {
+      yield { type: "text_delta", text: tail.text };
     }
 
     for (const [idx, tc] of activeTools) {
