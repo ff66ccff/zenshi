@@ -140,7 +140,7 @@ const IDLE_HANDLE_RELEASE_MS = 20;
  * Crash-safe append-only JSONL session store backed by an in-memory `SessionTree`.
  *
  * Guarantees:
- * - UTF-8 LF (`\n`) atomic single-line appends with burst-coalesced `FileHandle` reuse
+ * - UTF-8 LF (`\n`) complete single-line appends with burst-coalesced `FileHandle` reuse
  *   and turn/flush/idle `datasync` durability.
  * - Serialized async write queue preventing interleaved bytes under concurrent appends.
  * - Crash-safe reload that quarantines truncated/corrupt trailing lines and recovers the
@@ -197,7 +197,7 @@ export class SessionStore {
     const lineBuffer = encodeJsonLine(header);
     const handle = await open(resolvedPath, flag);
     try {
-      await handle.write(lineBuffer, 0, lineBuffer.length);
+      await writeFully(handle, lineBuffer);
       if (fsync) {
         await handle.datasync();
       }
@@ -367,7 +367,7 @@ export class SessionStore {
             rawBuffer[validPrefixByteEnd - 1] !== LF_BYTE
           ) {
             const lf = Buffer.from([LF_BYTE]);
-            await handle.write(lf, 0, lf.length, validPrefixByteEnd);
+            await writeFully(handle, lf, validPrefixByteEnd);
           }
           if (fsync) {
             await handle.datasync();
@@ -531,7 +531,10 @@ export class SessionStore {
           this.#activeHandle = handle;
         }
         try {
-          await handle.write(lineBuffer, 0, lineBuffer.length);
+          await writeFully(handle, lineBuffer, null, () => {
+            // If a later write fails, the next queued entry must start on a fresh line.
+            this.#needsLeadingNewline = true;
+          });
           if (this.#fsync) {
             this.#pendingDatasync = true;
           }
@@ -702,6 +705,28 @@ export async function listSessionFiles(directory: string): Promise<SessionFileSu
 
   summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   return summaries;
+}
+
+async function writeFully(
+  handle: FileHandle,
+  buffer: Buffer,
+  position: number | null = null,
+  onPartialWrite?: () => void,
+): Promise<void> {
+  let offset = 0;
+  while (offset < buffer.length) {
+    const { bytesWritten } = await handle.write(
+      buffer,
+      offset,
+      buffer.length - offset,
+      position === null ? null : position + offset,
+    );
+    if (bytesWritten === 0) {
+      throw new SessionError("SESSION_WRITE_STALLED", "Session file write made no progress.");
+    }
+    offset += bytesWritten;
+    if (offset < buffer.length) onPartialWrite?.();
+  }
 }
 
 function encodeJsonLine(record: SessionHeader | SessionEntry, leadingNewline = false): Buffer {
