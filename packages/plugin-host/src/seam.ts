@@ -74,6 +74,25 @@ interface ConsumerSubscription {
   active: boolean;
 }
 
+function registrationScope(
+  operation: "provide" | "consume",
+  seamId: string,
+  fallback: HostEffectScope,
+  consumer: ConsumerActivation | undefined,
+): HostEffectScope {
+  if (consumer?.consumedChain.includes(seamId)) {
+    throw new SeamCycleError([...consumer.consumedChain, seamId]);
+  }
+
+  // Async continuations retain their activation even after withdrawal. Never
+  // promote a stale registration to the longer-lived plugin scope.
+  const owner = consumer?.scope ?? fallback;
+  if (consumer?.suspended || owner.invalidated || fallback.invalidated) {
+    throw new Error(`Cannot ${operation} seam "${seamId}" on an invalidated or disposed scope.`);
+  }
+  return owner;
+}
+
 export interface SeamGraphEdge {
   readonly seamId: string;
   readonly providerPluginId: string;
@@ -167,18 +186,7 @@ export class SeamRegistry {
     }
 
     const activeConsumer = this.activationContext.getStore();
-    if (activeConsumer && activeConsumer.consumedChain.includes(seam.id)) {
-      throw new SeamCycleError([...activeConsumer.consumedChain, seam.id]);
-    }
-
-    const ownerScope =
-      activeConsumer && !activeConsumer.suspended && !activeConsumer.scope.invalidated
-        ? activeConsumer.scope
-        : fallbackOwnerScope;
-
-    if (ownerScope.invalidated || ownerScope.disposed) {
-      throw new Error(`Cannot provide seam "${seam.id}" on an invalidated or disposed scope.`);
-    }
+    const ownerScope = registrationScope("provide", seam.id, fallbackOwnerScope, activeConsumer);
 
     if (this.providers.has(seam.id)) {
       throw new SeamAlreadyProvidedError(seam.id);
@@ -208,9 +216,7 @@ export class SeamRegistry {
     }
     scopeSet.add(seam.id);
 
-    if (activeConsumer && ownerScope === activeConsumer.scope) {
-      activeConsumer.providedSeams.add(seam.id);
-    }
+    activeConsumer?.providedSeams.add(seam.id);
 
     // Trigger all existing subscriptions for this seam in registration order.
     const subs = this.subscriptions.get(seam.id);
@@ -269,25 +275,23 @@ export class SeamRegistry {
   /**
    * Subscribe a consumer to `seam`. Immediately activates if a provider is already live;
    * automatically suspends and re-activates whenever the provider is withdrawn or hot-swapped.
+   * Nested subscriptions live only for the activation that registered them.
    */
   consume<T>(
     seam: SeamToken<T>,
     handler: SeamConsumerHandler<T>,
-    ownerScope: HostEffectScope,
+    fallbackOwnerScope: HostEffectScope,
     pluginId: string,
   ): Disposable {
     if (!isSeamToken(seam)) {
       throw new TypeError("consume() requires a valid SeamToken created with defineSeam().");
     }
-    if (ownerScope.invalidated || ownerScope.disposed) {
-      throw new Error(`Cannot consume seam "${seam.id}" on an invalidated or disposed scope.`);
-    }
-
-    // Check immediate circularity if consume() is nested inside an activation chain.
-    const activeConsumer = this.activationContext.getStore();
-    if (activeConsumer && activeConsumer.consumedChain.includes(seam.id)) {
-      throw new SeamCycleError([...activeConsumer.consumedChain, seam.id]);
-    }
+    const ownerScope = registrationScope(
+      "consume",
+      seam.id,
+      fallbackOwnerScope,
+      this.activationContext.getStore(),
+    );
 
     const sub: ConsumerSubscription = {
       id: this.nextSubscriptionId++,
@@ -334,9 +338,12 @@ export class SeamRegistry {
 
     const work = this.runActivation(sub, impl, chain);
     this.pendingWork.add(work);
-    void work.finally(() => {
+    // Match whenIdle's all-settled semantics. A detached finally() would
+    // create a second, unhandled rejection when the activation fails.
+    const removePending = (): void => {
       this.pendingWork.delete(work);
-    });
+    };
+    void work.then(removePending, removePending);
   }
 
   private async runActivation(
@@ -398,9 +405,6 @@ export class SeamRegistry {
       await this.suspendActivation(activation);
       if (sub.activation === activation) {
         sub.activation = null;
-      }
-      if (err instanceof SeamCycleError) {
-        throw err;
       }
       if (this.onConsumerError) {
         this.onConsumerError(sub.pluginId, sub.seamId, err);
