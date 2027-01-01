@@ -100,6 +100,43 @@ describe("SessionTree branching, forkAt, labels, and tree queries", () => {
     expect(a1Node.children[1]!.children[1]!.isActiveLeaf).toBe(true);
   });
 
+  it("materializes a fork at the end of a deep history without overflowing the stack", () => {
+    const tree = makeTree();
+    const length = 12_000;
+    for (let i = 0; i < length; i++) {
+      tree.append({
+        kind: "message",
+        id: `msg-${i}`,
+        timestamp: i + 1,
+        role: "user",
+        content: [{ type: "text", text: "continue" }],
+      });
+    }
+
+    const fork = tree.getLeafId()!;
+    const bookmark = tree.append({ kind: "branch_label", targetId: fork, label: "checkpoint" });
+    tree.forkAt(fork);
+    const reply = tree.append({
+      kind: "message",
+      role: "assistant",
+      content: [{ type: "text", text: "done" }],
+    });
+
+    let node = tree.getTree()[0]!;
+    for (let i = 1; i < length; i++) {
+      node = node.children[0]!;
+    }
+    expect(node.entry).toBe(tree.getEntry(fork));
+    expect(node.depth).toBe(length - 1);
+    expect(node.label).toBe("checkpoint");
+    expect(node.isActiveBranch).toBe(true);
+    expect(node.isActiveLeaf).toBe(false);
+    expect(node.children.map((child) => child.entry.id)).toEqual([bookmark.id, reply.id]);
+    expect(node.children[0]!.isActiveBranch).toBe(false);
+    expect(node.children[1]!.isActiveLeaf).toBe(true);
+    expect(node.children[1]!.depth).toBe(length);
+  });
+
   it("supports forking to root (null) to create an independent sibling root branch", () => {
     const tree = makeTree();
     const r1 = tree.append({
@@ -121,6 +158,17 @@ describe("SessionTree branching, forkAt, labels, and tree queries", () => {
     expect(tree.findCommonAncestor(r1.id, r2.id)).toBeNull();
     expect(tree.getTree()).toHaveLength(2);
     expect(tree.listBranches().map((b) => b.leafId)).toEqual([r1.id, r2.id]);
+
+    const snapshot = tree.getTree();
+    const second = tree.append({ kind: "branch_label", targetId: r2.id, label: "second" });
+    tree.forkAt(r1.id);
+    const first = tree.append({ kind: "branch_label", targetId: r1.id, label: "first" });
+
+    const roots = tree.getTree();
+    expect(roots.map((root) => root.entry.id)).toEqual([r1.id, r2.id]);
+    expect(roots.map((root) => root.children[0]?.entry.id)).toEqual([first.id, second.id]);
+    expect(snapshot.map((root) => root.children.length)).toEqual([0, 0]);
+    expect(snapshot.map((root) => root.label)).toEqual([null, null]);
   });
 
   it("tracks branch labels without creating spurious branches and supports renaming/clearing", () => {

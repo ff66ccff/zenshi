@@ -388,20 +388,28 @@ export class SessionTree {
       }
     }
 
-    const roots = this.#childrenByParent.get(null) ?? [];
-    const buildNode = (entry: SessionEntry, depth: number): SessionTreeNode => {
-      const rawChildren = this.#childrenByParent.get(entry.id) ?? [];
-      return {
-        entry,
-        depth,
-        label: this.#labelsByTarget.get(entry.id) ?? null,
-        isActiveBranch: activePathIds.has(entry.id),
-        isActiveLeaf: this.#leafId === entry.id,
-        children: rawChildren.map((child) => buildNode(child, depth + 1)),
-      };
-    };
-
-    return roots.map((root) => buildNode(root, 0));
+    // Fill each sibling list in append order without recursing down long sessions.
+    const roots: SessionTreeNode[] = [];
+    const pending = [{ entries: this.#childrenByParent.get(null) ?? [], depth: 0, nodes: roots }];
+    while (pending.length > 0) {
+      const { entries, depth, nodes } = pending.pop()!;
+      for (const entry of entries) {
+        const children: SessionTreeNode[] = [];
+        nodes.push({
+          entry,
+          depth,
+          label: this.#labelsByTarget.get(entry.id) ?? null,
+          isActiveBranch: activePathIds.has(entry.id),
+          isActiveLeaf: this.#leafId === entry.id,
+          children,
+        });
+        const childEntries = this.#childrenByParent.get(entry.id);
+        if (childEntries !== undefined && childEntries.length > 0) {
+          pending.push({ entries: childEntries, depth: depth + 1, nodes: children });
+        }
+      }
+    }
+    return roots;
   }
 
   #insertValidatedEntry(entry: SessionEntry): void {
