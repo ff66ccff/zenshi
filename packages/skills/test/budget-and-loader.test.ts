@@ -12,16 +12,82 @@ import {
   applyRulesBudget,
   BUILTIN_SKILL_NAMES,
   COMBINED_BASE_TOKEN_LIMIT,
+  CORE_BASE_PROMPT_TOKENS,
   DEFAULT_RULE_FILE_MAX_BYTES,
   estimateTokens,
+  renderSkillIndex,
   resolveDefaultBuiltinSkillsDir,
   SkillLoader,
   SkillLoaderError,
   truncateRuleToByteLimit,
+  type DiscoveredSkill,
 } from "../src/index.js";
 
+function indexSkill(
+  name: string,
+  description: string,
+  invoke: DiscoveredSkill["invoke"] = "auto",
+): DiscoveredSkill {
+  return {
+    name,
+    description,
+    invoke,
+    slash: true,
+    slashTriggers: [`/${name}`],
+    dirPath: `/skills/${name}`,
+    filePath: `/skills/${name}/SKILL.md`,
+    sourceLayer: "workspace-hierarchical",
+    priority: 2,
+  };
+}
+
 describe("progressive disclosure, combined <1K token budget, and KV prefix stability", () => {
-  it("keeps @zenshi/core (615 tok) + ALL built-in skills L0+L1 index strictly under 1,000 tokens", () => {
+  it("reserves the measured core footprint by default", () => {
+    expect(CORE_BASE_PROMPT_TOKENS).toBe(measureBasePromptBudget().totalTokens);
+  });
+
+  it("skips oversized entries without crowding out later skills or counting hidden skills", () => {
+    const first = indexSkill("brief", "Short   description");
+    const last = indexSkill("review", "Review changes");
+    const skills = [
+      first,
+      indexSkill("verbose", "文".repeat(300)),
+      indexSkill("private", "Private", "internal"),
+      indexSkill("manual", "Manual", "user-only"),
+      last,
+    ];
+    const result = renderSkillIndex(skills);
+    expect(result.includedSkills).toEqual([first, last]);
+    expect(result.omittedCount).toBe(1);
+    expect(result.text).toBe(
+      "Skills:\n- brief: Short description\n- review: Review changes\n(1 more skills available via skill search)",
+    );
+    expect(result.budget.totalTokens).toBe(
+      measureBasePromptBudget().totalTokens + estimateTokens(result.text),
+    );
+    expect(result.budget.withinBudget).toBe(true);
+    expect(renderSkillIndex(skills, { maxEntries: 2 })).toEqual(result);
+  });
+
+  it("counts the heading, separators and overflow notice against the exclusive limit", () => {
+    const first = indexSkill("brief", "Short");
+    const skills = [first, indexSkill("second", "Another")];
+    const options = { maxEntries: 1, coreBaseTokens: 10 };
+    const line = "Skills:\n- brief: Short";
+    const exactLimit = options.coreBaseTokens + estimateTokens(line);
+    const tight = renderSkillIndex(skills, { ...options, combinedLimitTokens: exactLimit + 1 });
+    expect(tight.text).toBe(line);
+    expect(tight.budget.remainingTokens).toBe(1);
+    expect(tight.omittedCount).toBe(1);
+    expect(renderSkillIndex([first], { ...options, combinedLimitTokens: exactLimit })).toMatchObject({
+      text: "",
+      includedSkills: [],
+      omittedCount: 1,
+      budget: { withinBudget: true },
+    });
+  });
+
+  it("keeps @zenshi/core + ALL built-in skills L0+L1 index strictly under 1,000 tokens", () => {
     const coreBudget = measureBasePromptBudget();
     expect(coreBudget.totalTokens).toBeLessThan(COMBINED_BASE_TOKEN_LIMIT);
 
@@ -66,6 +132,17 @@ describe("progressive disclosure, combined <1K token budget, and KV prefix stabi
       expect(autoNames).toContain("grill-me");
       expect(autoNames).toContain("zenshi-ui-craft");
       expect(autoIndex.budget.totalTokens).toBeLessThan(fullIndex.budget.totalTokens);
+
+      // Exhausting the budget omits the index without loading or disabling skills.
+      expect(loader.renderIndex({ combinedLimitTokens: coreBudget.totalTokens })).toMatchObject({
+        text: "",
+        includedSkills: [],
+        omittedCount: autoNames.length,
+        budget: { withinBudget: false },
+      });
+      expect(loader.renderIndex({ maxEntries: 0 }).omittedCount).toBe(autoNames.length);
+      expect(loader.isBodyLoaded("plan")).toBe(false);
+      expect(loader.resolveSlashInvocation("/plan")?.skill.name).toBe("plan");
     } finally {
       fs.rmSync(tmpCwd, { recursive: true, force: true });
       fs.rmSync(tmpGlobal, { recursive: true, force: true });

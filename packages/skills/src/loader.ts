@@ -56,11 +56,11 @@ export interface SkillIndexOptions {
   readonly includeUserOnly?: boolean;
   /** Include `invoke: "internal"` skills. Defaults to `false`. */
   readonly includeInternal?: boolean;
-  /** Maximum number of catalog entries before emitting a compact overflow note. */
+  /** Maximum number of catalog entries. An overflow note is added if it fits. */
   readonly maxEntries?: number;
   /** Optional single-line description character guard for third-party skills. */
   readonly maxDescriptionChars?: number;
-  /** Core base prompt token count used in the budget report (default 615). */
+  /** Core base prompt token count reserved before rendering the index. */
   readonly coreBaseTokens?: number;
   /** Combined Layer 0 + Layer 1 token ceiling (default 1000). */
   readonly combinedLimitTokens?: number;
@@ -178,7 +178,7 @@ export function renderSkillIndex(
 ): SkillIndexResult {
   const includeUserOnly = options.includeUserOnly ?? false;
   const includeInternal = options.includeInternal ?? false;
-  const maxEntries = options.maxEntries ?? 30;
+  const maxEntries = Math.trunc(options.maxEntries ?? 30);
   const coreBaseTokens = options.coreBaseTokens ?? CORE_BASE_PROMPT_TOKENS;
   const combinedLimitTokens = options.combinedLimitTokens ?? COMBINED_BASE_TOKEN_LIMIT;
 
@@ -188,31 +188,30 @@ export function renderSkillIndex(
     return true;
   });
 
-  const includedSkills = eligible.slice(0, maxEntries);
-  const omittedCount = Math.max(0, eligible.length - includedSkills.length);
+  const includedSkills: DiscoveredSkill[] = [];
+  let text = "";
+  let budget = measureCombinedPromptBudget(text, coreBaseTokens, combinedLimitTokens);
 
-  if (includedSkills.length === 0) {
-    const budget = measureCombinedPromptBudget("", coreBaseTokens, combinedLimitTokens);
-    return {
-      text: "",
-      includedSkills: [],
-      omittedCount: 0,
-      estimatedTokens: 0,
-      budget,
-    };
+  // Measure the exact serialized candidate so rounding happens once for the
+  // whole index, including the heading and line breaks.
+  function tryAppend(line: string): boolean {
+    const candidate = `${text || "Skills:"}\n${line}`;
+    const next = measureCombinedPromptBudget(candidate, coreBaseTokens, combinedLimitTokens);
+    if (!next.withinBudget) return false;
+    text = candidate;
+    budget = next;
+    return true;
   }
 
-  const lines: string[] = ["Skills:"];
-  for (const skill of includedSkills) {
+  for (const skill of eligible) {
+    if (includedSkills.length >= maxEntries || budget.remainingTokens <= 1) break;
     const desc = normalizeDescription(skill.description, options.maxDescriptionChars);
-    lines.push(`- ${skill.name}: ${desc}`);
+    if (tryAppend(`- ${skill.name}: ${desc}`)) includedSkills.push(skill);
   }
-  if (omittedCount > 0) {
-    lines.push(`(${omittedCount} more skills available via skill search)`);
+  const omittedCount = eligible.length - includedSkills.length;
+  if (omittedCount > 0 && includedSkills.length > 0) {
+    tryAppend(`(${omittedCount} more skills available via skill search)`);
   }
-
-  const text = lines.join("\n");
-  const budget = measureCombinedPromptBudget(text, coreBaseTokens, combinedLimitTokens);
 
   return {
     text,

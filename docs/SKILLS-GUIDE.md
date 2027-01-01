@@ -28,10 +28,12 @@ Rather than dumping every skill manual into turn 1, `@zenshi/skills` enforces st
 
 | Layer | Loaded When | Budget / Guarantee | Contents |
 | --- | --- | --- | --- |
-| **Layer 0 — Core Kernel** | Always (prefix-cached) | `~615` tokens (`CORE_BASE_PROMPT_TOKENS`) | `BASE_SYSTEM_PROMPT` + 4 core primitive tool schemas (`read`, `write`, `edit`, `bash`) |
-| **Layer 1 — Skill Index** | Always (compact catalog) | Layer 0 + Layer 1 `< 1,000` tokens | Frontmatter `name` + concise one-line `description` + slash command metadata (`renderSkillIndex()`) |
+| **Layer 0 — Core Kernel** | Always (prefix-cached) | `CORE_BASE_PROMPT_TOKENS` (checked against `measureBasePromptBudget()` in tests) | `BASE_SYSTEM_PROMPT` + 4 core primitive tool schemas (`read`, `write`, `edit`, `bash`) |
+| **Layer 1 — Skill Index** | When entries fit | Layer 0 + Layer 1 `< 1,000` estimated tokens | Frontmatter `name` + concise one-line `description` (`renderSkillIndex()`) |
 | **Layer 2 — Skill Body** | On slash command or auto-match | `<= 2,000` tokens recommended (`DEFAULT_SKILL_BODY_TOKEN_LIMIT`) | Active `SKILL.md` workflow instructions injected for the current turn |
 | **Layer 3 — Targeted References** | On demand during active step | Loaded per sub-task only | Deep specs inside `skills/<name>/references/*.md` (for example `archetypes.md`, `tokens-schema.md`, `anti-patterns.md`) |
+
+`renderSkillIndex()` considers eligible skills in discovery order. It skips entries that exceed the remaining budget and adds an overflow note only if it fits. Omitted skills stay available through their enabled slash commands. If the core already reaches the configured limit, the index is empty and `budget.withinBudget` is false.
 
 Supplementary executable tooling (validators, linters, audit scripts) runs as tools or commands outside the prompt context so zero source boilerplate consumes context tokens.
 

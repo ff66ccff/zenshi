@@ -5,9 +5,10 @@
 
 /**
  * Baseline token footprint of `@zenshi/core`'s base system prompt + 4 core
- * primitive tool schemas (`read`, `write`, `edit`, `bash`).
+ * primitive tool schemas (`read`, `write`, `edit`, `bash`). Checked against
+ * measureBasePromptBudget() in tests to avoid a runtime dependency on core.
  */
-export const CORE_BASE_PROMPT_TOKENS = 615;
+export const CORE_BASE_PROMPT_TOKENS = 692;
 
 /**
  * Hard ceiling (in estimated tokens) for Layer 0 (core base prompt + 4 tools)
