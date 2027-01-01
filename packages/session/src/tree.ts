@@ -65,6 +65,13 @@ export interface SessionTreeInit {
 
 const PREVIEW_MAX_CHARS = 80;
 
+interface BranchSummary {
+  readonly depth: number;
+  readonly messageCount: number;
+  readonly label: string | null;
+  readonly latest: { readonly message: MessageEntry; preview?: string } | undefined;
+}
+
 /**
  * Pure in-memory append-only branchable session tree.
  *
@@ -320,56 +327,47 @@ export class SessionTree {
    */
   listBranches(): BranchInfo[] {
     const branches: BranchInfo[] = [];
+    // Parents are always appended before their children. Keep each summary only
+    // until its last child, so a long linear history needs just one at a time.
+    const pending = new Map<string, BranchSummary>();
 
     for (const entry of this.#orderedEntries) {
+      const { parentId } = entry;
+      const parent = parentId === null ? undefined : pending.get(parentId);
+      if (parentId !== null && this.#childrenByParent.get(parentId)?.at(-1) === entry) {
+        pending.delete(parentId);
+      }
+
+      const depth = (parent?.depth ?? 0) + 1;
+      const isMessage = entry.kind === "message";
+      const messageCount = (parent?.messageCount ?? 0) + (isMessage ? 1 : 0);
+      const latest: BranchSummary["latest"] = isMessage ? { message: entry } : parent?.latest;
+      const label = this.#labelsByTarget.get(entry.id) ?? (isMessage ? null : parent?.label ?? null);
       const children = this.#childrenByParent.get(entry.id);
       if (children !== undefined && children.length > 0) {
+        // Only an unbranched tail of metadata can inherit a bookmark.
+        pending.set(entry.id, {
+          depth,
+          messageCount,
+          latest,
+          label: children.length === 1 ? label : null,
+        });
         continue;
       }
 
-      const path = this.getBranch(entry.id);
-      let messageCount = 0;
-      let latestMessage: MessageEntry | undefined;
-      for (const node of path) {
-        if (node.kind === "message") {
-          messageCount += 1;
-          latestMessage = node;
-        }
+      // Metadata siblings can share a preview. Never format superseded messages.
+      if (latest !== undefined) {
+        latest.preview ??= buildMessagePreview(latest.message);
       }
-
-      let label = this.#labelsByTarget.get(entry.id) ?? null;
-      if (label === null && entry.kind !== "message") {
-        // If trailing non-message metadata (e.g. branch_label / model_change) sits directly on
-        // the branch tip without further messages, resolve the label attached to the tip message.
-        for (let i = path.length - 2; i >= 0; i -= 1) {
-          const ancestor = path[i];
-          if (ancestor === undefined) {
-            break;
-          }
-          const ancestorChildren = this.#childrenByParent.get(ancestor.id);
-          if (ancestorChildren !== undefined && ancestorChildren.length > 1) {
-            break;
-          }
-          const ancestorLabel = this.#labelsByTarget.get(ancestor.id);
-          if (ancestorLabel !== undefined) {
-            label = ancestorLabel;
-            break;
-          }
-          if (ancestor.kind === "message") {
-            break;
-          }
-        }
-      }
-
       branches.push({
         leafId: entry.id,
         tipEntry: entry,
         label,
-        depth: path.length,
+        depth,
         messageCount,
         isActive: this.#leafId === entry.id,
         updatedAt: entry.timestamp,
-        preview: latestMessage !== undefined ? buildMessagePreview(latestMessage) : "",
+        preview: latest?.preview ?? "",
       });
     }
 

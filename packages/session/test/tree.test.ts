@@ -16,6 +16,73 @@ describe("SessionTree branching, forkAt, labels, and tree queries", () => {
     });
   }
 
+  it("does not reread the shared history or reformat its preview as more tips are added", () => {
+    const tree = makeTree();
+    const shared = tree.prepareEntry({
+      kind: "message",
+      role: "user",
+      content: [{ type: "text", text: "  Shared\n prompt " }],
+    });
+    // Count work on a real entry without making the test depend on wall-clock timing.
+    let parentReads = 0;
+    let contentReads = 0;
+    const observed = new Proxy(shared, {
+      get(target, key, receiver) {
+        if (key === "parentId") parentReads += 1;
+        if (key === "content") contentReads += 1;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    tree.commitPreparedEntry(observed);
+    for (let i = 0; i < 64; i++) {
+      tree.append({ kind: "model_change", model: "local" });
+    }
+    const fork = tree.getLeafId();
+    function measure(tips: number) {
+      parentReads = 0;
+      contentReads = 0;
+      const branches = tree.listBranches();
+      expect(branches).toHaveLength(tips);
+      expect(branches.every((b) => b.depth === 66 && b.messageCount === 1)).toBe(true);
+      expect(branches.every((b) => b.preview === "Shared prompt")).toBe(true);
+      return { parentReads, contentReads };
+    }
+
+    tree.append({ kind: "model_change", model: "local", parentId: fork });
+    const single = measure(1);
+    for (let i = 1; i < 128; i++) {
+      tree.append({ kind: "model_change", model: "local", parentId: fork });
+    }
+    expect(measure(128)).toEqual(single);
+  });
+
+  it("keeps labels local to unbranched metadata tails and lists interleaved tips in append order", () => {
+    const tree = makeTree();
+    const message = tree.append({
+      kind: "message",
+      role: "user",
+      content: [{ type: "text", text: "First" }],
+    });
+    const bookmark = tree.append({ kind: "branch_label", targetId: message.id, label: "start" });
+    const left = tree.append({ kind: "model_change", model: "left" });
+    const beforeFork = tree.listBranches();
+    expect(beforeFork[0]?.label).toBe("start");
+
+    const other = tree.append({ kind: "model_change", model: "other", parentId: null });
+    const right = tree.append({ kind: "model_change", model: "right", parentId: bookmark.id });
+    const labeled = tree.append({ kind: "branch_label", targetId: right.id, label: "right tip" });
+    tree.forkAt(left.id);
+    const branches = tree.listBranches();
+    expect(branches.map((b) => b.leafId)).toEqual([left.id, other.id, labeled.id]);
+    expect(branches).toMatchObject([
+      { label: null, preview: "First", depth: 3, messageCount: 1, isActive: true },
+      { label: null, preview: "", depth: 1, messageCount: 0, isActive: false },
+      { label: "right tip", preview: "First", depth: 4, messageCount: 1, isActive: false },
+    ]);
+    expect(branches[2]?.tipEntry).toBe(labeled);
+    expect(beforeFork[0]?.label).toBe("start");
+  });
+
   it("preserves sibling branches completely intact across multi-level forkAt operations", () => {
     const tree = makeTree();
 
