@@ -28,6 +28,7 @@ export class HostEffectScope implements EffectScope {
   private readonly onError?: (error: unknown, scopeLabel: string) => void;
   private readonly parent?: HostEffectScope;
   private readonly children = new Set<HostEffectScope>();
+  private parentDisposer?: Disposable;
   private readonly entries: DisposerEntry[] = [];
   private readonly preDisposeHooks: DisposeFn[] = [];
   private nextEntryId = 1;
@@ -102,7 +103,7 @@ export class HostEffectScope implements EffectScope {
     );
     this.children.add(child);
     // Register child disposal in LIFO order on parent so creation order is respected.
-    this.onDispose(async () => {
+    child.parentDisposer = this.onDispose(async () => {
       this.children.delete(child);
       await child.dispose();
     });
@@ -212,6 +213,13 @@ export class HostEffectScope implements EffectScope {
     this._disposed = true;
     this._disposing = false;
     this.parent?.children.delete(this);
+
+    // A manually disposed child must also remove the automatic parent cleanup entry.
+    // The handle is already inactive when the parent is the caller, so this is safe
+    // during both direct child disposal and parent-driven LIFO teardown.
+    const parentDisposer = this.parentDisposer;
+    this.parentDisposer = undefined;
+    await parentDisposer?.dispose();
 
     if (errors.length > 0 && !this.onError) {
       if (errors.length === 1) {
