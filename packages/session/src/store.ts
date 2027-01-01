@@ -133,6 +133,7 @@ interface RawLineSlice {
 const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 const LF_BYTE = 0x0a;
 const CR_BYTE = 0x0d;
+const MAX_HEADER_BYTES = 64 * 1024;
 const MAX_SNIPPET_LEN = 160;
 const IDLE_HANDLE_RELEASE_MS = 20;
 
@@ -659,6 +660,7 @@ export class SessionStore {
 
 /**
  * Lists valid `.jsonl` session files inside a directory, sorted newest-modified first.
+ * The first nonempty record must fit within 64 KiB including leading blanks, excluding CRLF.
  * Skips `.corrupt-*` quarantine sidecars and unreadable/non-session files safely.
  */
 export async function listSessionFiles(directory: string): Promise<SessionFileSummary[]> {
@@ -671,6 +673,8 @@ export async function listSessionFiles(directory: string): Promise<SessionFileSu
   }
 
   const summaries: SessionFileSummary[] = [];
+  // Reuse the scan buffer across files. Allow a final LF or CRLF at the byte limit.
+  const buffer = Buffer.allocUnsafe(MAX_HEADER_BYTES + 2);
   for (const name of entries) {
     if (!name.endsWith(".jsonl") || name.includes(".corrupt-")) {
       continue;
@@ -681,11 +685,11 @@ export async function listSessionFiles(directory: string): Promise<SessionFileSu
       if (!info.isFile()) {
         continue;
       }
-      const firstLine = await readFirstLineUtf8(fullPath);
-      if (firstLine === null) {
+      const headerLine = await readHeaderLine(fullPath, buffer);
+      if (headerLine === null) {
         continue;
       }
-      const header = validateSessionHeader(JSON.parse(firstLine));
+      const header = validateSessionHeader(JSON.parse(headerLine));
       summaries.push({
         filePath: fullPath,
         sessionId: header.sessionId,
@@ -756,42 +760,48 @@ function scanJsonlLines(buffer: Buffer): RawLineSlice[] {
   return slices;
 }
 
-async function readFirstLineUtf8(filePath: string): Promise<string | null> {
+function decodeHeaderLine(buffer: Buffer, start: number, end: number): string | null {
+  if (end > start && buffer[end - 1] === CR_BYTE) {
+    end -= 1;
+  }
+  if (end === start || end > MAX_HEADER_BYTES) {
+    return null;
+  }
+
+  // Match replay: ignore blank lines, but leave JSON whitespace validation to JSON.parse.
+  const text = buffer.toString("utf8", start, end);
+  if (text.trim().length === 0) {
+    return null;
+  }
+  return start === 0 && text.startsWith("\uFEFF") ? text.slice(1) : text;
+}
+
+async function readHeaderLine(filePath: string, buffer: Buffer): Promise<string | null> {
   const handle = await open(filePath, "r");
   try {
-    const chunks: Buffer[] = [];
-    const chunkSize = 4096;
+    let start = 0;
     let position = 0;
-    const maxHeaderBytes = 64 * 1024;
-
-    while (position < maxHeaderBytes) {
-      const buf = Buffer.allocUnsafe(chunkSize);
-      const { bytesRead } = await handle.read(buf, 0, chunkSize, position);
+    while (position < buffer.length) {
+      const length = Math.min(4096, buffer.length - position);
+      const { bytesRead } = await handle.read(buffer, position, length, position);
       if (bytesRead === 0) {
-        break;
+        return decodeHeaderLine(buffer, start, position);
       }
-      const slice = buf.subarray(0, bytesRead);
-      const lfIndex = slice.indexOf(LF_BYTE);
-      if (lfIndex !== -1) {
-        chunks.push(slice.subarray(0, lfIndex));
-        break;
-      }
-      chunks.push(slice);
-      position += bytesRead;
-    }
 
-    if (chunks.length === 0) {
-      return null;
+      const end = position + bytesRead;
+      for (; position < end; position += 1) {
+        if (buffer[position] !== LF_BYTE) {
+          continue;
+        }
+        const line = decodeHeaderLine(buffer, start, position);
+        if (line !== null) {
+          return line;
+        }
+        start = position + 1;
+      }
     }
-    let full = Buffer.concat(chunks);
-    if (full.length >= UTF8_BOM.length && full.subarray(0, 3).equals(UTF8_BOM)) {
-      full = full.subarray(3);
-    }
-    if (full.length > 0 && full[full.length - 1] === CR_BYTE) {
-      full = full.subarray(0, full.length - 1);
-    }
-    const text = full.toString("utf8").trim();
-    return text.length > 0 ? text : null;
+    // No complete record within the budget. A parseable prefix can still have trailing junk.
+    return null;
   } finally {
     await handle.close();
   }
