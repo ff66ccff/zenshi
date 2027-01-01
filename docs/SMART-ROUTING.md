@@ -17,6 +17,18 @@ Every request can enter or exit Zenshi in any of 4 supported wire protocols (`SU
 
 Translators preserve streaming text deltas, reasoning/thinking deltas, tool call arguments, cache-control hints, and token usage accounting symmetrically across dialects using a zero-dependency SSE parser and encoder (`parseSseStream`, `SseDecoder`, `formatSseEvent`).
 
+### Resuming a persistent Responses stream
+
+If a hosted OpenAI Responses stream closes while a job is `queued` or `in_progress`,
+Zenshi uses the response ID to poll the same endpoint. It compares the final text
+and reasoning summaries separately with the content already streamed. A matching
+prefix is skipped even across block boundaries. If a snapshot rewrites a prefix,
+Zenshi keeps the streamed content and skips the rest of that channel to avoid replay.
+
+Tool calls are matched by call or item ID. A closed call is skipped. For an open call,
+Zenshi emits only a matching argument suffix and uses the final arguments to close
+the call. Calls first seen in the snapshot are delivered normally.
+
 ---
 
 ## Configuring Endpoints, Pools & 6 Routing Strategies

@@ -292,13 +292,31 @@ export async function retrieveOpenAIResponse(options: {
  * Poll a background OpenAI Responses job until it reaches a terminal status
  * (`completed`, `incomplete`, `failed`, or `cancelled`), emitting IR stream events.
  */
-export async function* pollBackgroundResponse(
+export function pollBackgroundResponse(
   options: PollBackgroundResponseOptions,
+): AsyncIterable<StreamEvent> {
+  return pollResponses(options);
+}
+
+interface StreamedOutput {
+  text: string;
+  thinking: string;
+  readonly byItemId: ReadonlyMap<string, ActiveFnCall>;
+}
+
+interface SnapshotContext extends DecodeStreamContext {
+  readonly streamedOutput?: StreamedOutput;
+}
+
+async function* pollResponses(
+  options: PollBackgroundResponseOptions,
+  streamedOutput?: StreamedOutput,
 ): AsyncIterable<StreamEvent> {
   const pollIntervalMs = Math.max(0, options.pollIntervalMs ?? 1_500);
   const maxPollMs = Math.max(1, options.maxPollMs ?? 30 * 60 * 1_000);
   const startedAt = Date.now();
-  const decodeCtx: DecodeStreamContext = {
+  const decodeCtx: SnapshotContext = {
+    ...(streamedOutput ? { streamedOutput } : {}),
     ...(options.model !== undefined ? { model: options.model } : {}),
     ...(options.pricing !== undefined ? { pricing: options.pricing } : {}),
   };
@@ -545,6 +563,23 @@ function finalizeFnCall(fn: ActiveFnCall, overrideArgs?: string): StreamEvent {
   };
 }
 
+// The JSON snapshot groups deltas into blocks that may split anywhere in
+// the streamed prefix. Once they disagree, replaying that channel is unsafe.
+function snapshotSuffix(prefix: string): (block: string) => string {
+  let offset = 0;
+  let matches = true;
+  return (block) => {
+    if (!matches) return "";
+    const overlap = Math.min(prefix.length - offset, block.length);
+    if (!prefix.startsWith(block.slice(0, overlap), offset)) {
+      matches = false;
+      return "";
+    }
+    offset += overlap;
+    return block.slice(overlap);
+  };
+}
+
 function parseReasoningEffort(raw: unknown): ReasoningEffort | undefined {
   if (
     raw === "none" ||
@@ -755,6 +790,11 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     let sawThinkingDelta = false;
     let sawCurrentReasoningPartDelta = false;
     let emittedDone = false;
+    const rCtx = ctx as ResponsesDecodeStreamContext | undefined;
+    // Retain only provider content for resumable streams, excluding display separators.
+    const prefix = rCtx?.persistentReasoning && rCtx.baseUrl
+      ? { text: "", thinking: "", byItemId }
+      : undefined;
 
     const isRetryableStreamError = (code: string | undefined, message: string): boolean => {
       const combined = `${code ?? ""} ${message}`;
@@ -812,6 +852,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           const delta = asString(payload.delta);
           if (delta && delta.length > 0) {
             sawTextDelta = true;
+            if (prefix) prefix.text += delta;
             yield { type: "text_delta", text: delta };
           }
           break;
@@ -831,6 +872,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           if (delta && delta.length > 0) {
             sawThinkingDelta = true;
             sawCurrentReasoningPartDelta = true;
+            if (prefix) prefix.thinking += delta;
             yield { type: "thinking_delta", thinking: delta };
           }
           break;
@@ -843,6 +885,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
             if (doneText && doneText.length > 0) {
               sawThinkingDelta = true;
               sawCurrentReasoningPartDelta = true;
+              if (prefix) prefix.thinking += doneText;
               yield { type: "thinking_delta", thinking: doneText };
             }
           }
@@ -947,6 +990,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
               const txt = isRecord(s) ? asString(s.text) : undefined;
               if (txt && txt.length > 0) {
                 sawThinkingDelta = true;
+                if (prefix) prefix.thinking += txt;
                 yield { type: "thinking_delta", thinking: txt };
               }
             }
@@ -956,6 +1000,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
               const txt = isRecord(block) ? asString(block.text) : undefined;
               if (txt && txt.length > 0) {
                 sawTextDelta = true;
+                if (prefix) prefix.text += txt;
                 yield { type: "text_delta", text: txt };
               }
             }
@@ -1081,14 +1126,13 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     }
 
     if (!emittedDone) {
-      const rCtx = ctx as ResponsesDecodeStreamContext | undefined;
       if (
-        rCtx?.persistentReasoning &&
-        rCtx.baseUrl &&
+        prefix &&
+        rCtx?.baseUrl &&
         responseId &&
         (lastStatus === "in_progress" || lastStatus === "queued")
       ) {
-        for await (const polledEvent of pollBackgroundResponse({
+        const snapshot = pollResponses({
           baseUrl: rCtx.baseUrl,
           responseId,
           ...(rCtx.apiKey !== undefined ? { apiKey: rCtx.apiKey } : {}),
@@ -1099,26 +1143,14 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           ...(rCtx.signal !== undefined ? { signal: rCtx.signal } : {}),
           ...(rCtx.pollIntervalMs !== undefined ? { pollIntervalMs: rCtx.pollIntervalMs } : {}),
           ...(rCtx.maxPollMs !== undefined ? { maxPollMs: rCtx.maxPollMs } : {}),
-        })) {
-          if (polledEvent.type === "text_delta" && sawTextDelta) continue;
-          if (polledEvent.type === "thinking_delta" && sawThinkingDelta) continue;
-          if (
-            (polledEvent.type === "tool_call_start" ||
-              polledEvent.type === "tool_call_delta" ||
-              polledEvent.type === "tool_call_end") &&
-            sawToolCalls
-          ) {
-            continue;
-          }
-          if (polledEvent.type === "done") {
-            emittedDone = true;
+        }, prefix);
+        for await (const event of snapshot) {
+          if (event.type === "done") {
             for (const fn of byItemId.values()) {
-              if (!fn.closed) {
-                yield finalizeFnCall(fn);
-              }
+              if (!fn.closed) yield finalizeFnCall(fn);
             }
           }
-          yield polledEvent;
+          yield event;
         }
         return;
       }
@@ -1142,7 +1174,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     }
   },
 
-  decodeJsonResponse(body: unknown, ctx?: DecodeStreamContext): StreamEvent[] {
+  decodeJsonResponse(body: unknown, ctx?: SnapshotContext): StreamEvent[] {
     if (!isRecord(body)) {
       return [
         {
@@ -1156,6 +1188,12 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     const responseId = asString(body.id);
     const model = asString(body.model) ?? ctx?.model;
     const outputItems = asArray(body.output) ?? [];
+    const streamed = ctx?.streamedOutput;
+    const textSuffix = streamed && snapshotSuffix(streamed.text);
+    const thinkingSuffix = streamed && snapshotSuffix(streamed.thinking);
+    const byCallId = streamed && new Map(
+      Array.from(streamed.byItemId.values(), (fn) => [fn.callId, fn]),
+    );
     let sawToolCalls = false;
 
     outputItems.forEach((rawItem, index) => {
@@ -1166,19 +1204,40 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
         const summaries = asArray(rawItem.summary) ?? [];
         for (const s of summaries) {
           if (isRecord(s) && typeof s.text === "string" && s.text.length > 0) {
-            events.push({ type: "thinking_delta", thinking: s.text });
+            const thinking = thinkingSuffix ? thinkingSuffix(s.text) : s.text;
+            if (thinking) events.push({ type: "thinking_delta", thinking });
           }
         }
       } else if (rawItem.type === "message") {
         const content = asArray(rawItem.content) ?? [];
         for (const block of content) {
           if (isRecord(block) && typeof block.text === "string" && block.text.length > 0) {
-            events.push({ type: "text_delta", text: block.text });
+            const text = textSuffix ? textSuffix(block.text) : block.text;
+            if (text) events.push({ type: "text_delta", text });
           }
         }
       } else if (rawItem.type === "function_call") {
         sawToolCalls = true;
-        const callId = asString(rawItem.call_id) ?? asString(rawItem.id) ?? `call_${index}`;
+        const itemId = asString(rawItem.id);
+        const callId = asString(rawItem.call_id) ?? itemId ?? `call_${index}`;
+        // A snapshot can reorder calls or add a call_id after the SSE item.
+        // Keep the identity and index already exposed to downstream clients.
+        const fn = byCallId?.get(callId) ?? (itemId ? streamed?.byItemId.get(itemId) : undefined);
+        if (fn) {
+          if (fn.closed) return;
+          const args = asString(rawItem.arguments);
+          const prior = fn.chunks.join("");
+          if (args?.startsWith(prior) && args.length > prior.length) {
+            events.push({
+              type: "tool_call_delta",
+              id: fn.callId,
+              argumentsDelta: args.slice(prior.length),
+              index: fn.index,
+            });
+          }
+          events.push(finalizeFnCall(fn, args));
+          return;
+        }
         const name = asString(rawItem.name) ?? "";
         const rawArgs = asString(rawItem.arguments) ?? "{}";
         const parsed = safeParseToolArguments(rawArgs);
