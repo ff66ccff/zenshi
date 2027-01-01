@@ -751,7 +751,8 @@ export async function* executeWithFailover(
     const onCallerAbort = (): void => {
       attemptController.abort(callerSignal?.reason);
     };
-    callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+    if (callerSignal?.aborted) onCallerAbort();
+    else callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
 
     const ttftTimeoutMs = resolveEffectiveTtftTimeoutMs(
       endpoint,
@@ -806,19 +807,8 @@ export async function* executeWithFailover(
       }
     };
 
-    const releaseDispatchSlot = await pool.acquireDispatchSlot(endpoint.id, callerSignal);
-    if (releaseDispatchSlot === null) {
-      const abortedInfo = classifyThrownFailure(callerSignal?.reason, callerSignal);
-      telemetry.emit("route:error", {
-        reqId,
-        error: abortedInfo.message,
-        timestamp: pool.now(),
-      });
-      yield { type: "error", error: abortedInfo };
-      return;
-    }
-
-    pool.markRequestStart(endpoint.id, attemptStart);
+    let releaseDispatchSlot: (() => void) | null = null;
+    let requestStarted = false;
     let hasCommittedOutput = false;
     let hasEmittedToolCall = false;
     let emittedRouteSelected = false;
@@ -827,6 +817,15 @@ export async function* executeWithFailover(
     let attemptError: StreamErrorInfo | undefined;
 
     try {
+      // Queue time counts toward the attempt deadlines. A slot can also be
+      // granted just before cancellation, while this continuation is pending.
+      releaseDispatchSlot = await pool.acquireDispatchSlot(endpoint.id, attemptController.signal);
+      if (!releaseDispatchSlot || attemptController.signal.aborted) {
+        throw attemptController.signal.reason;
+      }
+      pool.markRequestStart(endpoint.id, attemptStart);
+      requestStarted = true;
+
       const translator = getTranslator(endpoint.dialect);
       const sanitizedReq = sanitizeRequestForDialect(request, endpoint.dialect);
       const runtimeAuth = await resolveEndpointRuntimeAuth(
@@ -835,6 +834,7 @@ export async function* executeWithFailover(
         pool.now(),
         attemptController.signal,
       );
+      attemptController.signal.throwIfAborted();
       const explicitAuthHeader =
         endpoint.authMode && endpoint.authMode !== "auto"
           ? { "x-zenshi-auth-mode": endpoint.authMode }
@@ -891,7 +891,6 @@ export async function* executeWithFailover(
             retryable: false,
           };
           reconcileOnce(0, pool.now());
-          pool.markRequestEnd(endpoint.id);
           telemetry.emit("route:error", {
             reqId,
             error: cancelInfo.message,
@@ -911,6 +910,7 @@ export async function* executeWithFailover(
         }
       }
 
+      attemptController.signal.throwIfAborted();
       const response = await endpointFetch(finalUrl, {
         method: outboundReq.method,
         headers: finalHeaders,
@@ -1110,15 +1110,16 @@ export async function* executeWithFailover(
             : estimateUsageCostUsd(finalUsage, endpoint.pricing)
           : 0,
       );
-      pool.markRequestEnd(endpoint.id);
-      releaseDispatchSlot();
+      if (requestStarted) pool.markRequestEnd(endpoint.id);
+      releaseDispatchSlot?.();
     }
 
     // Handle attempt failure.
     if (attemptError) {
       lastError = attemptError;
 
-      if (attemptError.code !== "ABORTED") {
+      // A timeout in the local queue says nothing about upstream health.
+      if (requestStarted && attemptError.code !== "ABORTED") {
         pool.recordFailure(endpoint.id, {
           ...(attemptError.statusCode !== undefined
             ? { statusCode: attemptError.statusCode }

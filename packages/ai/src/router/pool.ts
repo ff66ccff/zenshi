@@ -1365,6 +1365,7 @@ export class AccountPool {
     endpointId: string,
     signal?: AbortSignal,
   ): Promise<(() => void) | null> {
+    if (signal?.aborted) return null;
     const ep = this.endpoints.get(endpointId);
     const maxConcurrency =
       ep?.maxConcurrency !== undefined && ep.maxConcurrency > 0
@@ -1402,9 +1403,10 @@ export class AccountPool {
       });
     };
 
-    while (true) {
-      if (signal?.aborted) return null;
-
+    const wakeNext = (): void => {
+      if (state.dispatchInflight < maxConcurrency) state.dispatchWaiters.shift()?.();
+    };
+    while (!signal?.aborted) {
       if (maxConcurrency > 0 && state.dispatchInflight >= maxConcurrency) {
         const gotSlot = await new Promise<boolean>((resolve) => {
           const wake = (): void => {
@@ -1419,7 +1421,7 @@ export class AccountPool {
           state.dispatchWaiters.push(wake);
           signal?.addEventListener("abort", onAbort, { once: true });
         });
-        if (!gotSlot) return null;
+        if (!gotSlot) break;
         continue;
       }
 
@@ -1443,7 +1445,7 @@ export class AccountPool {
 
       if (delayMs > 0) {
         const ok = await waitAbortable(delayMs);
-        if (!ok) return null;
+        if (!ok) break;
         continue;
       }
 
@@ -1456,10 +1458,14 @@ export class AccountPool {
         if (released) return;
         released = true;
         state.dispatchInflight = Math.max(0, state.dispatchInflight - 1);
-        const nextWaiter = state.dispatchWaiters.shift();
-        if (nextWaiter) nextWaiter();
+        wakeNext();
       };
     }
+
+    // A woken waiter can abort before it resumes or while pacing. Pass
+    // the available capacity on, even if no more releases are coming.
+    wakeNext();
+    return null;
   }
 
   private getOrCreateState(endpointId: string, now: number = this.clock()): MutableEndpointState {
