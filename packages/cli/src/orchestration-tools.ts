@@ -245,6 +245,8 @@ export interface OrchestrationToolsetHandle {
 // Subagent Profiles & Guards
 // ---------------------------------------------------------------------------
 
+const REASONING_EFFORTS: readonly ReasoningEffort[] = ["none", "low", "medium", "high", "xhigh", "max"];
+
 interface SubagentProfile {
   readonly name: string;
   readonly description: string;
@@ -337,6 +339,7 @@ interface LazySwarmModule {
       readonly brief: string;
       readonly workspacePath: string;
       readonly model?: string;
+      readonly reasoningEffort?: ReasoningEffort;
       readonly signal: AbortSignal;
       postMessage(text: string): Promise<unknown>;
     }) => Promise<void>;
@@ -520,7 +523,7 @@ export function createOrchestrationToolset(
           },
           reasoningEffort: {
             type: "string",
-            enum: ["none", "low", "medium", "high", "xhigh", "max"],
+            enum: REASONING_EFFORTS,
             description: "Optional reasoning effort override for this subagent.",
           },
         },
@@ -539,10 +542,10 @@ export function createOrchestrationToolset(
           ? args["model"].trim()
           : (options.getSubagentModel?.() || options.getModel());
       const rawEffort = typeof args["reasoningEffort"] === "string" ? args["reasoningEffort"].trim() : "";
-      const validEfforts = new Set<ReasoningEffort>(["none", "low", "medium", "high", "xhigh", "max"]);
-      const requestedEffort: ReasoningEffort | undefined = validEfforts.has(rawEffort as ReasoningEffort)
-        ? (rawEffort as ReasoningEffort)
-        : (options.getSubagentReasoningEffort?.() ?? options.getReasoningEffort?.());
+      const requestedEffort =
+        REASONING_EFFORTS.find((effort) => effort === rawEffort) ??
+        options.getSubagentReasoningEffort?.() ??
+        options.getReasoningEffort?.();
 
       if (!promptText) {
         return { content: "Subagent 'prompt' must be non-empty.", isError: true };
@@ -1103,7 +1106,9 @@ export function createOrchestrationToolset(
             const startedAt = enqueued?.startedAt ?? Date.now();
             const workerModel = resolveWorkerModel(wctx.model ?? enqueued?.model);
             const workerEffort =
-              options.getSubagentReasoningEffort?.() ?? options.getReasoningEffort?.();
+              wctx.reasoningEffort ??
+              options.getSubagentReasoningEffort?.() ??
+              options.getReasoningEffort?.();
             const workerTranscript: SubagentTranscriptItem[] = [
               {
                 id: `${workerSubId}_u0`,
@@ -1284,6 +1289,11 @@ export function createOrchestrationToolset(
           description: "Workspace isolation ('share' uses git worktree, 'branch' uses local clone).",
         },
         model: { type: "string", description: "Optional model override." },
+        reasoningEffort: {
+          type: "string",
+          enum: REASONING_EFFORTS,
+          description: "Optional reasoning effort for all workers created by this 'add' action.",
+        },
         n: { type: "integer", description: "Number of homogeneous workers to spawn." },
         tasks: {
           type: "array",

@@ -28,6 +28,9 @@ A swarm persists minimal, auditable local state under the session swarm director
 - `members.json`: Live roster with worker state (`working`, `waiting`, `stopped`, `killed`), workspace mode, and read cursors.
 - `plan.json`: High-level goal, per-worker ownership summaries, thread groupings, and optional visual artifact notes.
 
+## Worker Reasoning
+For `swarm` action `add`, set `reasoningEffort` to `none`, `low`, `medium`, `high`, `xhigh`, or `max`. The setting applies to every worker in that call, including groups created with `n` or `tasks`. Omit it to inherit the subagent setting, then the parent session setting.
+
 ## Workspace Isolation Modes
 Choose the lowest-friction isolation mode that prevents concurrent write conflicts:
 - **`inherit`**: Shared repository working directory. Use for read-only investigators, verifiers, or single-file authors with strictly disjoint file ownership.

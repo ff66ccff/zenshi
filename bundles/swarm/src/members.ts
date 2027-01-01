@@ -6,6 +6,13 @@ export type MemberState = "working" | "waiting" | "stopped" | "killed";
 
 export type WorkspaceMode = "inherit" | "share" | "branch";
 
+export const SWARM_REASONING_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"] as const;
+export type SwarmReasoningEffort = (typeof SWARM_REASONING_EFFORTS)[number];
+
+export function isSwarmReasoningEffort(value: unknown): value is SwarmReasoningEffort {
+  return SWARM_REASONING_EFFORTS.some((effort) => effort === value);
+}
+
 export interface SwarmMemberRecord {
   readonly name: string;
   readonly role?: string;
@@ -14,6 +21,8 @@ export interface SwarmMemberRecord {
   readonly workspacePath: string;
   readonly branchName?: string;
   readonly model?: string;
+  /** Explicit launch override. Omit to let the executor inherit its defaults. */
+  readonly reasoningEffort?: SwarmReasoningEffort;
   readonly group?: string;
   readonly brief?: string;
   readonly addedBy?: string;
@@ -54,6 +63,7 @@ export interface UpsertMemberInput {
   readonly workspacePath: string;
   readonly branchName?: string;
   readonly model?: string;
+  readonly reasoningEffort?: SwarmReasoningEffort;
   readonly group?: string;
   readonly brief?: string;
   readonly addedBy?: string;
@@ -136,6 +146,7 @@ function parseMemberRecord(raw: unknown): SwarmMemberRecord | undefined {
     workspacePath: raw.workspacePath,
     ...(typeof raw.branchName === "string" ? { branchName: raw.branchName } : {}),
     ...(typeof raw.model === "string" ? { model: raw.model } : {}),
+    ...(isSwarmReasoningEffort(raw.reasoningEffort) ? { reasoningEffort: raw.reasoningEffort } : {}),
     ...(typeof raw.group === "string" ? { group: raw.group } : {}),
     ...(typeof raw.brief === "string" ? { brief: raw.brief } : {}),
     ...(typeof raw.addedBy === "string" ? { addedBy: raw.addedBy } : {}),
@@ -334,6 +345,7 @@ export class MemberRosterStore {
         );
       }
       const now = new Date().toISOString();
+      const reasoningEffort = input.reasoningEffort ?? existing?.reasoningEffort;
       const record: SwarmMemberRecord = {
         name: input.name,
         ...(input.role !== undefined
@@ -354,6 +366,7 @@ export class MemberRosterStore {
           : existing?.model !== undefined
             ? { model: existing.model }
             : {}),
+        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
         ...(input.group !== undefined
           ? { group: input.group }
           : existing?.group !== undefined

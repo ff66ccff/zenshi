@@ -31,6 +31,7 @@ export {
   type SwarmChannelRecord,
   type SwarmMemberRecord,
   type SwarmMembersFile,
+  type SwarmReasoningEffort,
   type UpdateMemberStateOptions,
   type UpsertMemberInput,
   type WorkspaceMode,

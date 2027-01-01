@@ -21,6 +21,81 @@ afterEach(async () => {
 });
 
 describe("Swarm plugin tool suite", () => {
+  it("keeps a group's reasoning effort through queueing and roster reload", async () => {
+    const cwd = await makeTempDir();
+    const stateDir = path.join(cwd, "state");
+    const started: Array<[string, string | undefined]> = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const runtime = new SwarmRuntime({
+      repoRoot: cwd,
+      stateDir,
+      maxConcurrentWorkers: 1,
+      workerExecutor: async (ctx) => {
+        started.push([ctx.name, ctx.reasoningEffort]);
+        await gate;
+      },
+    });
+    try {
+      const swarm = createSwarmTools(runtime).find((t) => t.schema.name === "swarm")!;
+      const result = await swarm.execute(
+        { action: "add", name: "review", brief: "Review", tasks: ["a", "b"], reasoningEffort: "xhigh" },
+        { cwd },
+      );
+      expect(result.isError).toBe(false);
+      const settled = runtime.waitForAllWorkers();
+      release();
+      await settled;
+      expect(started).toEqual([
+        ["review-1", "xhigh"],
+        ["review-2", "xhigh"],
+      ]);
+      expect(swarm.schema.parameters.properties.reasoningEffort?.enum).toEqual([
+        "none", "low", "medium", "high", "xhigh", "max",
+      ]);
+    } finally {
+      release();
+      await runtime.dispose();
+    }
+
+    const restored = new SwarmRuntime({ repoRoot: cwd, stateDir });
+    try {
+      const { members } = await restored.getStatus();
+      const group = members.filter((m) => m.group === "review");
+      expect(group.map((m) => m.reasoningEffort)).toEqual(["xhigh", "xhigh"]);
+      expect(members.find((m) => m.name === "coordinator")).not.toHaveProperty("reasoningEffort");
+    } finally {
+      await restored.dispose();
+    }
+  });
+
+  it("rejects invalid reasoning effort before adding any workers", async () => {
+    const cwd = await makeTempDir();
+    const runtime = new SwarmRuntime({ repoRoot: cwd, stateDir: path.join(cwd, "state") });
+    try {
+      const swarm = createSwarmTools(runtime).find((t) => t.schema.name === "swarm")!;
+      for (const reasoningEffort of ["urgent", "", 1, null]) {
+        const result = await swarm.execute(
+          { action: "add", name: "review", brief: "Review", reasoningEffort },
+          { cwd },
+        );
+        expect(result.isError).toBe(true);
+        expect(result.content).toContain("reasoningEffort");
+      }
+      expect((await runtime.getStatus()).members.map((m) => m.name)).toEqual(["coordinator"]);
+      const switchResult = await swarm.execute(
+        { action: "model", name: "coordinator", model: "other", reasoningEffort: "low" },
+        { cwd },
+      );
+      expect(switchResult.isError).toBe(true);
+      expect(switchResult.content).toContain("reasoningEffort");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
   it("exposes manifest and executes swarm, post_message, read_board, and swarm_wait tools", async () => {
     const dir = await makeTempDir();
     const runtime = new SwarmRuntime({

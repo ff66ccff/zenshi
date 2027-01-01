@@ -1,5 +1,5 @@
 import type { SwarmRuntime } from "./coordinator.js";
-import type { WorkspaceMode } from "./members.js";
+import { isSwarmReasoningEffort, SWARM_REASONING_EFFORTS, type WorkspaceMode } from "./members.js";
 import type { MergeBackStrategy } from "./worktree.js";
 
 /**
@@ -104,6 +104,11 @@ export const SWARM_TOOL_SCHEMA: SwarmToolSchema = {
       model: {
         type: "string",
         description: "Model identifier for action='add' or action='model'.",
+      },
+      reasoningEffort: {
+        type: "string",
+        enum: SWARM_REASONING_EFFORTS,
+        description: "Optional reasoning effort for all workers created by this 'add' action.",
       },
       all: {
         type: "boolean",
@@ -257,6 +262,10 @@ export function createSwarmTool(
     async execute(args, ctx): Promise<SwarmToolResult> {
       const action = asOptionalString(args.action);
       const caller = ctx.agentName ?? defaultAgent;
+      const { reasoningEffort } = args;
+      if (reasoningEffort !== undefined && action !== "add") {
+        return { content: "reasoningEffort is only supported for action='add'.", isError: true };
+      }
 
       try {
         switch (action) {
@@ -296,6 +305,12 @@ export function createSwarmTool(
                 isError: true,
               };
             }
+            if (reasoningEffort !== undefined && !isSwarmReasoningEffort(reasoningEffort)) {
+              return {
+                content: `Expected reasoningEffort to be one of: ${SWARM_REASONING_EFFORTS.join(", ")}.`,
+                isError: true,
+              };
+            }
             const workspaceRaw = asOptionalString(args.workspace);
             const workspace: WorkspaceMode =
               workspaceRaw === "share" || workspaceRaw === "branch" || workspaceRaw === "inherit"
@@ -306,6 +321,7 @@ export function createSwarmTool(
               brief,
               workspace,
               model: asOptionalString(args.model),
+              reasoningEffort,
               fork: asOptionalString(args.fork),
               channels: asOptionalStringArray(args.channels),
               n: asOptionalInteger(args.n),

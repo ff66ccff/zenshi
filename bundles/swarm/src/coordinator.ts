@@ -12,6 +12,7 @@ import {
   validateWorkerName,
   type SwarmChannelRecord,
   type SwarmMemberRecord,
+  type SwarmReasoningEffort,
   type WorkspaceMode,
 } from "./members.js";
 import { StallMonitor, type StallMonitorOptions } from "./monitor.js";
@@ -30,6 +31,7 @@ export interface WorkerContext {
   readonly workspacePath: string;
   readonly branchName?: string;
   readonly model?: string;
+  readonly reasoningEffort?: SwarmReasoningEffort;
   readonly group?: string;
   readonly board: SwarmBoard;
   readonly roster: MemberRosterStore;
@@ -71,6 +73,7 @@ export interface AddMemberOptions {
   readonly brief: string;
   readonly workspace?: WorkspaceMode;
   readonly model?: string;
+  readonly reasoningEffort?: SwarmReasoningEffort;
   readonly role?: string;
   readonly addedBy?: string;
   readonly fork?: string;
@@ -280,6 +283,7 @@ export class SwarmRuntime {
         workspacePath: provisioned.workspacePath,
         ...(provisioned.branchName !== undefined ? { branchName: provisioned.branchName } : {}),
         model,
+        reasoningEffort: options.reasoningEffort,
         ...(spec.group !== undefined ? { group: spec.group } : {}),
         brief: spec.brief,
         addedBy,
@@ -331,6 +335,7 @@ export class SwarmRuntime {
       workspacePath: record.workspacePath,
       ...(record.branchName !== undefined ? { branchName: record.branchName } : {}),
       ...(record.model !== undefined ? { model: record.model } : {}),
+      ...(record.reasoningEffort !== undefined ? { reasoningEffort: record.reasoningEffort } : {}),
       ...(record.group !== undefined ? { group: record.group } : {}),
       board: this.board,
       roster: this.roster,

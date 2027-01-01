@@ -9,6 +9,7 @@ import {
   resolveStdioSpawnSpec,
 } from "../../../bundles/mcp-client/src/index.js";
 import { parseSkillDocument } from "../../skills/src/index.js";
+import { createOrchestrationToolset } from "../src/orchestration-tools.js";
 import {
   createAgentSession,
   type SubagentTelemetrySnapshot,
@@ -40,6 +41,60 @@ function makeToolCallEnd(id: string, name: string, args: Readonly<Record<string,
 }
 
 describe("Verification regressions: Swarm add, deferred tools, plan bash lock, hooks & MCP", () => {
+  it.each([
+    { override: "none", subagent: "high", expected: "none" },
+    { override: "max", subagent: undefined, expected: "max" },
+    { override: undefined, subagent: "high", expected: "high" },
+    { override: undefined, subagent: undefined, expected: "low" },
+  ] as const)("forwards swarm reasoning effort to the worker request ($expected)", async ({
+    override,
+    subagent,
+    expected,
+  }) => {
+    const cwd = makeWorkDir();
+    let finish!: (status: string) => void;
+    const completed = new Promise<string>((resolve) => {
+      finish = resolve;
+    });
+    const requests: Array<string | undefined> = [];
+    const handle = createOrchestrationToolset({
+      cwd,
+      parentSessionId: "swarm-effort",
+      getModel: () => "test-model",
+      getReasoningEffort: () => "low",
+      getSubagentReasoningEffort: () => subagent,
+      searchTools: [],
+      onSubagentUpdate: ({ status }) => {
+        if (status === "done" || status === "error") finish(status);
+      },
+      streamFn: async function* (req) {
+        requests.push(req.reasoningEffort);
+        yield { type: "text_delta", text: "Done" };
+        yield { type: "done", stopReason: "end_turn", usage: createTokenUsage({ input: 1, output: 1 }) };
+      },
+    });
+    try {
+      const swarm = handle.tools.find((t) => t.schema.name === "swarm")!;
+      const result = await swarm.execute(
+        {
+          action: "add",
+          name: "review",
+          brief: "Review",
+          ...(override !== undefined ? { reasoningEffort: override } : {}),
+        },
+        { cwd },
+      );
+      expect(result.isError).toBe(false);
+      expect(await completed).toBe("done");
+      expect(requests).toEqual([expected]);
+      expect(swarm.schema.parameters.properties.reasoningEffort?.enum).toEqual([
+        "none", "low", "medium", "high", "xhigh", "max",
+      ]);
+    } finally {
+      await handle.dispose();
+    }
+  });
+
   it("executes Swarm action:add via createAgentSession and persists coordinator + worker roster", async () => {
     const cwd = makeWorkDir("zenshi-swarm-reg-");
     const homeDir = makeWorkDir("zenshi-swarm-home-");
